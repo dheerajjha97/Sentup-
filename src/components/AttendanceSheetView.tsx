@@ -12,7 +12,6 @@ import {
   Building2,
   Clock,
   SlidersHorizontal,
-  Image as ImageIcon,
 } from 'lucide-react';
 import { AdmitCardRecord, FacultyType } from '../types/admitCard';
 import {
@@ -139,7 +138,6 @@ export const AttendanceSheetView: React.FC<AttendanceSheetViewProps> = ({
   const [roomNo, setRoomNo] = useState<string>('');
   const [sortMode, setSortMode] = useState<SortMode>('SERIAL');
   const [studentsPerPage, setStudentsPerPage] = useState<number>(25);
-  const [includePhoto, setIncludePhoto] = useState<boolean>(true);
 
   // Sync default class selection if user switches module from drawer and current class has 0 students
   useEffect(() => {
@@ -302,7 +300,7 @@ export const AttendanceSheetView: React.FC<AttendanceSheetViewProps> = ({
       schoolCode: resolvedSchoolMeta.code,
       schoolName: resolvedSchoolMeta.name,
       roomNo: roomNo.trim(),
-      includePhoto,
+      includePhoto: false,
       studentsPerPage,
     }),
     [
@@ -314,7 +312,6 @@ export const AttendanceSheetView: React.FC<AttendanceSheetViewProps> = ({
       selectedSubjectLabel,
       resolvedSchoolMeta,
       roomNo,
-      includePhoto,
       studentsPerPage,
     ]
   );
@@ -647,21 +644,6 @@ export const AttendanceSheetView: React.FC<AttendanceSheetViewProps> = ({
                 </select>
               </div>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setIncludePhoto((prev) => !prev)}
-              aria-pressed={includePhoto}
-              title="Toggle candidate photo column"
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 h-[30px] ${
-                includePhoto
-                  ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
-                  : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <ImageIcon className="h-3.5 w-3.5" />
-              <span>Photo</span>
-            </button>
           </div>
         </div>
       </section>
@@ -791,11 +773,6 @@ export const AttendanceSheetView: React.FC<AttendanceSheetViewProps> = ({
                       <th className="border border-slate-900 px-1.5 py-2 text-center font-bold w-9">
                         Sl.
                       </th>
-                      {includePhoto && (
-                        <th className="border border-slate-900 px-1 py-2 text-center font-bold w-12">
-                          Photo
-                        </th>
-                      )}
                       <th className="border border-slate-900 px-2 py-2 text-left font-bold w-36">
                         Roll Code / Roll No.
                         <div className="text-[9.5px] font-semibold text-slate-700">
@@ -832,21 +809,6 @@ export const AttendanceSheetView: React.FC<AttendanceSheetViewProps> = ({
                           <td className="border border-slate-900 px-1.5 py-1.5 text-center font-mono tabular-nums font-bold">
                             {sl}
                           </td>
-                          {includePhoto && (
-                            <td className="border border-slate-900 p-1 text-center">
-                              {rec.photoDataUrl ? (
-                                <img
-                                  src={rec.photoDataUrl}
-                                  alt={rec.studentName || `Candidate ${sl}`}
-                                  className="mx-auto h-10 w-8 object-cover border border-slate-400"
-                                />
-                              ) : (
-                                <div className="mx-auto flex h-10 w-8 items-center justify-center border border-dashed border-slate-400 text-[8px] text-slate-400">
-                                  Photo
-                                </div>
-                              )}
-                            </td>
-                          )}
                           <td className="border border-slate-900 px-2 py-1.5 font-mono tabular-nums text-[10.5px] leading-tight">
                             <div className="font-bold text-slate-950">{rollText}</div>
                             <div className="text-slate-700 mt-0.5">{rec.registrationNo || '---'}</div>

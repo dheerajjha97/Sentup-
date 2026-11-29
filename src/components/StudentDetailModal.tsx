@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Save, Check, User, FileText } from 'lucide-react';
+import { X, Save, Check, FileText } from 'lucide-react';
 import { AdmitCardRecord, ExamType, FacultyType } from '../types/admitCard';
 import {
   calculateStudentMarksSummary,
@@ -82,58 +82,27 @@ export const StudentDetailModal: React.FC<StudentDetailModalProps> = ({
 
         {/* Modal Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6">
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Left Column: Photo & Signature Preview */}
-            <div className="flex flex-col items-center justify-start rounded-lg border border-slate-200 bg-slate-50 p-4 lg:col-span-3">
-              <div className="text-xs font-medium text-slate-600 mb-2">Extracted Photograph</div>
-              {formData.photoDataUrl ? (
-                <img
-                  src={formData.photoDataUrl}
-                  alt={`${formData.studentName} photograph`}
-                  referrerPolicy="no-referrer"
-                  className="h-36 w-28 rounded border border-slate-300 bg-white object-contain p-0.5"
-                />
-              ) : (
-                <div className="flex h-36 w-28 flex-col items-center justify-center rounded border border-dashed border-slate-300 bg-white text-slate-400">
-                  <User className="h-8 w-8 mb-1" />
-                  <span className="text-[11px]">No Photo</span>
-                </div>
-              )}
-
-              <div className="text-xs font-medium text-slate-600 mt-4 mb-1.5">Extracted Signature</div>
-              {formData.signatureDataUrl ? (
-                <img
-                  src={formData.signatureDataUrl}
-                  alt={`${formData.studentName} signature`}
-                  referrerPolicy="no-referrer"
-                  className="h-12 w-36 rounded border border-slate-300 bg-white object-contain p-0.5"
-                />
-              ) : (
-                <div className="flex h-12 w-36 items-center justify-center rounded border border-dashed border-slate-300 bg-white text-[11px] text-slate-400">
-                  No Signature
-                </div>
-              )}
-
-              <div className="mt-4 w-full border-t border-slate-200 pt-3 text-left text-xs text-slate-500 space-y-1">
-                <div className="flex justify-between">
-                  <span>Exam:</span>
-                  <span className="font-medium text-slate-800">{formData.examType}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Stream:</span>
-                  <span className="font-medium text-slate-800">{formData.faculty}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Page No:</span>
-                  <span className="font-mono tabular-nums font-medium text-slate-800">
-                    {formData.sourcePageNumber}
-                  </span>
-                </div>
-              </div>
+          <div className="space-y-5">
+            {/* Compact Metadata Bar */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
+              <span>
+                Exam: <strong className="text-slate-900">{formData.examType}</strong>
+              </span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span>
+                Stream: <strong className="text-slate-900">{formData.faculty}</strong>
+              </span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span>
+                Source Page:{' '}
+                <strong className="font-mono tabular-nums text-slate-900">
+                  {formData.sourcePageNumber}
+                </strong>
+              </span>
             </div>
 
-            {/* Right Column: Editable Fields */}
-            <div className="space-y-5 lg:col-span-9">
+            {/* Editable Fields */}
+            <div className="space-y-5">
               <div>
                 <h3 className="text-xs font-semibold text-slate-900 pb-2 border-b border-slate-200">
                   01. Candidate &amp; Institution Details

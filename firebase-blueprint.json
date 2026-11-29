@@ -126,6 +126,7 @@
         "matricSentUp": { "$ref": "#/entities/MatricSentUpMarks", "type": "object" },
         "assignedTeacherEmails": { "type": "array", "description": "Bounded list (max 30) of lowercase teacher emails authorized to update marks for this student" },
         "assignedClerkEmails": { "type": "array", "description": "Bounded list (max 30) of lowercase clerk emails with strictly read-only print access for this student" },
+        "teacherEnteredSlots": { "type": "array", "description": "Bounded list (max 25) of canonical subject slot IDs entered by a Teacher so Random Marks Generator can skip and protect them" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -378,12 +379,84 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserWorkspaceSettings": {
+      "title": "UserWorkspaceSettings",
+      "description": "Owner-isolated cloud settings for Letter Pad & Lifafa profiles (10th/12th), School Code Class Locks, and 10th/12th School Code Pairs",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "letterPad12th": { "type": "object", "description": "Saved 12th Intermediate Letter Pad & Lifafa profile settings" },
+        "letterPad10th": { "type": "object", "description": "Saved 10th Matric Letter Pad & Lifafa profile settings" },
+        "schoolCodeRules": { "type": "array", "description": "Bounded list (max 100) of school code class lock rules" },
+        "schoolCodePairs": { "type": "array", "description": "Bounded list (max 100) of linked 10th/12th school code pairs" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "letterPad12th",
+        "letterPad10th",
+        "schoolCodeRules",
+        "schoolCodePairs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityLogEntry": {
+      "title": "ActivityLogEntry",
+      "description": "Immutable append-only activity log recording Admin, Teacher, Clerk, and Super Admin actions across the app",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["ADMIN", "TEACHER", "CLERK", "SUPER_ADMIN"], "maxLength": 24 },
+        "action": {
+          "type": "string",
+          "enum": [
+            "LOGIN",
+            "PDF_UPLOAD",
+            "STUDENT_ADD",
+            "STUDENT_EDIT",
+            "STUDENT_DELETE",
+            "BULK_DELETE",
+            "MARKS_EDIT",
+            "TEACHER_MARKS_SAVE",
+            "RANDOM_MARKS_RUN",
+            "EXCEL_DOWNLOAD",
+            "PDF_DOWNLOAD",
+            "ZIP_DOWNLOAD",
+            "STAFF_ASSIGN",
+            "SETTINGS_SAVE",
+            "FEATURE_POLICY_UPDATE"
+          ],
+          "maxLength": 32
+        },
+        "schoolCode": { "type": "string", "maxLength": 32 },
+        "examType": { "type": "string", "maxLength": 32 },
+        "details": { "type": "string", "maxLength": 300 },
+        "count": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "actorUid",
+        "actorEmail",
+        "actorName",
+        "actorRole",
+        "action",
+        "schoolCode",
+        "examType",
+        "details",
+        "count",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/StudentRecord" },
-      "description": "Stores extracted BSEB Admit Card student details and 10th/12th Sent-Up marks scoped to ownerId, authorized assignedTeacherEmails, and read-only assignedClerkEmails."
+      "description": "Stores extracted BSEB Admit Card student details, 10th/12th Sent-Up marks, and teacherEnteredSlots scoped to ownerId, authorized assignedTeacherEmails, and read-only assignedClerkEmails."
     },
     "/teacherAssignments/{assignmentId}": {
       "schema": { "$ref": "#/entities/TeacherAssignment" },
@@ -412,6 +485,14 @@
     "/schoolRegistry/{entryId}": {
       "schema": { "$ref": "#/entities/SchoolRegistryEntry" },
       "description": "Stores per-Admin School Code directory entries (PII isolated to owning adminUid and Super Admin nehajha.gyanora@gmail.com)."
+    },
+    "/userWorkspaceSettings/{userUid}": {
+      "schema": { "$ref": "#/entities/UserWorkspaceSettings" },
+      "description": "Stores per-Admin Letter Pad & Lifafa settings, School Code class locks, and 10th/12th school pairs isolated to userUid and Super Admin."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLogEntry" },
+      "description": "Append-only audit log of portal actions (logins, uploads, marks edits, random marks runs, downloads, staff assignments, feature policy updates). Readable by actorUid or Super Admin."
     }
   }
 }

@@ -99,7 +99,8 @@ service cloud.firestore {
           'compulsorySubject3', 'compulsorySubject4', 'additionalSubject',
           'allSubjectsSummary', 'sourceFileName', 'sourcePageNumber',
           'extractionMethod', 'interSentUp', 'matricSentUp',
-          'assignedTeacherEmails', 'assignedClerkEmails', 'createdAt', 'updatedAt'
+          'assignedTeacherEmails', 'assignedClerkEmails', 'teacherEnteredSlots',
+          'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_-]+$')
         && data.serialNo is number && data.serialNo >= 0 && data.serialNo <= 100000
@@ -122,6 +123,7 @@ service cloud.firestore {
         && isValidMatricSentUp(data.matricSentUp)
         && (!('assignedTeacherEmails' in data) || isValidStringList(data.assignedTeacherEmails, 0, 30))
         && (!('assignedClerkEmails' in data) || isValidStringList(data.assignedClerkEmails, 0, 30))
+        && (!('teacherEnteredSlots' in data) || isValidStringList(data.teacherEnteredSlots, 0, 25))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -310,6 +312,80 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidLetterPadMap(m) {
+      return m is map
+        && m.keys().hasOnly([
+          'designation', 'signatureDesignation', 'schoolNameHindi', 'blockDistrictHindi',
+          'recipientTitle', 'recipientDistrict', 'annualYear', 'sentUpYear',
+          'examStartDate', 'examEndDate', 'topMarginMm', 'sideMarginMm',
+          'paperMode', 'envelopeCopiesPerPage', 'envelopeBoxStyle',
+          'envelopeShowCutBorder', 'envelopeShowSchoolFooter',
+          'headerDeptLine', 'headerOfficeLine', 'headerSchoolCode',
+          'headerUdiseCode', 'headerEstYear', 'headerPhone', 'headerEmail',
+          'headerTheme', 'headerShowEmblem', 'headerLogoDataUrl'
+        ])
+        && (!('schoolNameHindi' in m) || (m.schoolNameHindi is string && m.schoolNameHindi.size() <= 240))
+        && (!('blockDistrictHindi' in m) || (m.blockDistrictHindi is string && m.blockDistrictHindi.size() <= 240))
+        && (!('headerLogoDataUrl' in m) || (m.headerLogoDataUrl is string && m.headerLogoDataUrl.size() <= 60000));
+    }
+
+    function isValidUserWorkspaceSettings(data) {
+      return data.keys().hasAll([
+          'uid', 'letterPad12th', 'letterPad10th',
+          'schoolCodeRules', 'schoolCodePairs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'letterPad12th', 'letterPad10th',
+          'schoolCodeRules', 'schoolCodePairs', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_-]+$')
+        && isValidLetterPadMap(data.letterPad12th)
+        && isValidLetterPadMap(data.letterPad10th)
+        && data.schoolCodeRules is list
+        && data.schoolCodeRules.size() <= 100
+        && (data.schoolCodeRules.size() == 0 || data.schoolCodeRules[0] is map)
+        && data.schoolCodePairs is list
+        && data.schoolCodePairs.size() <= 100
+        && (data.schoolCodePairs.size() == 0 || data.schoolCodePairs[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'actorName', 'actorRole',
+          'action', 'schoolCode', 'examType', 'details', 'count', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'actorName', 'actorRole',
+          'action', 'schoolCode', 'examType', 'details', 'count', 'createdAt'
+        ])
+        && data.actorUid is string
+        && data.actorUid.size() >= 1
+        && data.actorUid.size() <= 128
+        && data.actorUid.matches('^[a-zA-Z0-9_-]+$')
+        && data.actorEmail is string
+        && data.actorEmail.size() >= 3
+        && data.actorEmail.size() <= 160
+        && data.actorName is string
+        && data.actorName.size() <= 120
+        && data.actorRole in ['ADMIN', 'TEACHER', 'CLERK', 'SUPER_ADMIN']
+        && data.action in [
+          'LOGIN', 'PDF_UPLOAD', 'STUDENT_ADD', 'STUDENT_EDIT',
+          'STUDENT_DELETE', 'BULK_DELETE', 'MARKS_EDIT', 'TEACHER_MARKS_SAVE',
+          'RANDOM_MARKS_RUN', 'EXCEL_DOWNLOAD', 'PDF_DOWNLOAD', 'ZIP_DOWNLOAD',
+          'STAFF_ASSIGN', 'SETTINGS_SAVE', 'FEATURE_POLICY_UPDATE'
+        ]
+        && data.schoolCode is string && data.schoolCode.size() <= 32
+        && data.examType is string && data.examType.size() <= 32
+        && data.details is string && data.details.size() <= 300
+        && data.count is number && data.count >= 0 && data.count <= 100000
+        && data.createdAt is timestamp;
+    }
+
     function isStudentAssignedTeacher(res) {
       return hasVerifiedEmail()
         && 'assignedTeacherEmails' in res
@@ -375,11 +451,11 @@ service cloud.firestore {
           resource.data.ownerId == request.auth.uid
           || isAdmin()
           ||
-          // Tier 2: Assigned Teacher restricted strictly to Marks entry fields
+          // Tier 2: Assigned Teacher restricted strictly to Marks entry + teacherEnteredSlots fields
           (
             isStudentAssignedTeacher(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'interSentUp', 'matricSentUp', 'updatedAt'
+              'interSentUp', 'matricSentUp', 'teacherEnteredSlots', 'updatedAt'
             ])
           )
         );
@@ -657,6 +733,68 @@ service cloud.firestore {
       allow delete: if hasVerifiedEmail()
         && isValidId(entryId)
         && (resource.data.adminUid == request.auth.uid || isFeatureSuperAdmin());
+    }
+
+    match /userWorkspaceSettings/{userUid} {
+      // Pillar 6: Owner-isolated workspace settings (Letter Pad profiles + School Code Lock rules/pairs)
+      allow get: if hasVerifiedEmail()
+        && isValidId(userUid)
+        && (userUid == request.auth.uid || isFeatureSuperAdmin());
+
+      allow list: if false;
+
+      allow create: if hasVerifiedEmail()
+        && isValidId(userUid)
+        && userUid == request.auth.uid
+        && isValidUserWorkspaceSettings(request.resource.data)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if hasVerifiedEmail()
+        && isValidId(userUid)
+        && userUid == request.auth.uid
+        && isValidUserWorkspaceSettings(request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'letterPad12th', 'letterPad10th', 'schoolCodeRules', 'schoolCodePairs', 'updatedAt'
+        ]);
+
+      allow delete: if hasVerifiedEmail()
+        && isValidId(userUid)
+        && (userUid == request.auth.uid || isFeatureSuperAdmin());
+    }
+
+    match /activityLogs/{logId} {
+      // Pillar 6 & Pillar 8: Append-only audit trail readable only by actorUid or Super Admin nehajha.gyanora@gmail.com
+      allow get: if hasVerifiedEmail()
+        && isValidId(logId)
+        && (
+          resource == null
+          || resource.data.actorUid == request.auth.uid
+          || isFeatureSuperAdmin()
+        );
+
+      allow list: if hasVerifiedEmail()
+        && (
+          resource.data.actorUid == request.auth.uid
+          || isFeatureSuperAdmin()
+        );
+
+      allow create: if hasVerifiedEmail()
+        && isValidId(logId)
+        && isValidActivityLog(request.resource.data)
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.actorEmail == callerEmail()
+        && request.resource.data.createdAt == request.time;
+
+      // Immutable audit log: nobody can edit an existing activity record
+      allow update: if false;
+
+      allow delete: if isFeatureSuperAdmin()
+        && isValidId(logId);
     }
   }
 }

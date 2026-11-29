@@ -94,68 +94,6 @@ export async function extractFromUploadedFile(
     // Case 1: PDF Page has embedded selectable text layer (e.g., Matric Admit Cards or text-layer Inter Admit Cards)
     if (nonEmptyItems.length > 25) {
       const record = parseMatricTextItems(rawItems, pageNum, file.name, serialNo);
-
-      // Render page at fast thumbnail scale (0.75) to crop student Photo & Signature
-      try {
-        const viewport = page.getViewport({ scale: 0.75 });
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(viewport.width);
-        canvas.height = Math.round(viewport.height);
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-          if (record.examType === 'MATRIC (10th)') {
-            record.photoDataUrl = cropCanvasRegion(
-              canvas,
-              0.684,
-              0.129,
-              0.142,
-              0.122,
-              canvas.width,
-              canvas.height,
-              'image/jpeg',
-              0.82
-            );
-            record.signatureDataUrl = cropCanvasRegion(
-              canvas,
-              0.684,
-              0.255,
-              0.142,
-              0.036,
-              canvas.width,
-              canvas.height,
-              'image/jpeg',
-              0.82
-            );
-          } else {
-            record.photoDataUrl = cropCanvasRegion(
-              canvas,
-              0.848,
-              0.123,
-              0.105,
-              0.09,
-              canvas.width,
-              canvas.height,
-              'image/jpeg',
-              0.82
-            );
-            record.signatureDataUrl = cropCanvasRegion(
-              canvas,
-              0.848,
-              0.215,
-              0.105,
-              0.028,
-              canvas.width,
-              canvas.height,
-              'image/jpeg',
-              0.82
-            );
-          }
-        }
-      } catch {
-        // Non-fatal if photo crop fails
-      }
-
       results.push(record);
       onPageProgress(pageNum, numPages, record);
       continue;
@@ -242,31 +180,9 @@ async function extractFromRenderedCanvas(
   const elec1Img = cropCanvasRegion(canvas, 0.4905, 0.434, 0.2595, 0.0197, effW, effH, 'image/png');
   const elec2Img = cropCanvasRegion(canvas, 0.4905, 0.4632, 0.2595, 0.0197, effW, effH, 'image/png');
   const elec3Img = cropCanvasRegion(canvas, 0.4905, 0.4924, 0.2595, 0.0197, effW, effH, 'image/png');
+  const addl1Img = cropCanvasRegion(canvas, 0.7595, 0.434, 0.2065, 0.0197, effW, effH, 'image/png');
   const addl2Img = cropCanvasRegion(canvas, 0.7595, 0.4632, 0.2065, 0.0197, effW, effH, 'image/png');
-
-  // Crop student Photo and Signature from exact Intermediate box positions
-  const photoDataUrl = cropCanvasRegion(
-    canvas,
-    0.848,
-    0.123,
-    0.105,
-    0.132,
-    effW,
-    effH,
-    'image/jpeg',
-    0.85
-  );
-  const signatureDataUrl = cropCanvasRegion(
-    canvas,
-    0.848,
-    0.26,
-    0.105,
-    0.036,
-    effW,
-    effH,
-    'image/jpeg',
-    0.85
-  );
+  const addl3Img = cropCanvasRegion(canvas, 0.7595, 0.4924, 0.2065, 0.0197, effW, effH, 'image/png');
 
   const payload: OcrZonesPayload = {
     topFieldsImg,
@@ -276,7 +192,9 @@ async function extractFromRenderedCanvas(
     elec1Img,
     elec2Img,
     elec3Img,
+    addl1Img,
     addl2Img,
+    addl3Img,
   };
 
   let zones: InterOcrZonesInput | null = null;
@@ -313,8 +231,5 @@ async function extractFromRenderedCanvas(
     zones = await runBrowserOcrZones(payload);
   }
 
-  const record = parseInterOcrZones(zones, pageNum, fileName, serialNo, 'HYBRID_OCR');
-  record.photoDataUrl = photoDataUrl;
-  record.signatureDataUrl = signatureDataUrl;
-  return record;
+  return parseInterOcrZones(zones, pageNum, fileName, serialNo, 'HYBRID_OCR');
 }

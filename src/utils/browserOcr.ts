@@ -9,7 +9,9 @@ export interface OcrZonesPayload {
   elec1Img?: string;
   elec2Img?: string;
   elec3Img?: string;
+  addl1Img?: string;
   addl2Img?: string;
+  addl3Img?: string;
 }
 
 let blockWorker: Worker | null = null;
@@ -85,14 +87,18 @@ export async function runBrowserOcrZones(
     const elec1Text = payload.elec1Img ? (await line.recognize(payload.elec1Img)).data.text : '';
     const elec2Text = payload.elec2Img ? (await line.recognize(payload.elec2Img)).data.text : '';
     const elec3Text = payload.elec3Img ? (await line.recognize(payload.elec3Img)).data.text : '';
+    const addl1Text = payload.addl1Img ? (await line.recognize(payload.addl1Img)).data.text : '';
     const addl2Text = payload.addl2Img ? (await line.recognize(payload.addl2Img)).data.text : '';
+    const addl3Text = payload.addl3Img ? (await line.recognize(payload.addl3Img)).data.text : '';
     return {
       comp1Text,
       comp2Text,
       elec1Text,
       elec2Text,
       elec3Text,
+      addl1Text,
       addl2Text,
+      addl3Text,
     };
   })();
 
@@ -106,6 +112,8 @@ export async function runBrowserOcrZones(
     elec1Text: lineOut.elec1Text,
     elec2Text: lineOut.elec2Text,
     elec3Text: lineOut.elec3Text,
+    addl1Text: lineOut.addl1Text,
     addl2Text: lineOut.addl2Text,
+    addl3Text: lineOut.addl3Text,
   };
 }

@@ -20,7 +20,7 @@ import {
   MatricSentUpMarks,
   TeacherAssignment,
 } from '../types/admitCard';
-import { User, updateStudentMarksAsTeacher } from '../firebase';
+import { User, logAppActivity, updateStudentMarksAsTeacher } from '../firebase';
 import { getEffectiveInterSentUp, getEffectiveMatricSentUp } from '../utils/marksAndFormat';
 import {
   canonicalSubjectKey,
@@ -429,17 +429,193 @@ export const TeacherMarksPortal: React.FC<TeacherMarksPortalProps> = ({
     }));
   };
 
+  const computeNextTeacherEnteredSlots = (
+    rec: AdmitCardRecord,
+    nextInter: InterSentUpMarks,
+    nextMatric: MatricSentUpMarks
+  ): string[] => {
+    const slotSet = new Set<string>(
+      (rec.teacherEnteredSlots || []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+    );
+    const prevInter = getEffectiveInterSentUp(rec);
+    const prevMatric = getEffectiveMatricSentUp(rec);
+
+    if (rec.examType === 'INTERMEDIATE (+2)') {
+      const checks: Array<{ slotId: string; changed: boolean; filled: boolean }> = [
+        {
+          slotId: 'lang1',
+          changed: nextInter.lang1Marks !== prevInter.lang1Marks,
+          filled: cleanMarkForInput(nextInter.lang1Marks) !== '',
+        },
+        {
+          slotId: 'lang2',
+          changed: nextInter.lang2Marks !== prevInter.lang2Marks,
+          filled: cleanMarkForInput(nextInter.lang2Marks) !== '',
+        },
+        {
+          slotId: 'elective1',
+          changed:
+            nextInter.elective1Theory !== prevInter.elective1Theory ||
+            nextInter.elective1Practical !== prevInter.elective1Practical,
+          filled:
+            cleanMarkForInput(nextInter.elective1Theory) !== '' ||
+            cleanMarkForInput(nextInter.elective1Practical) !== '',
+        },
+        {
+          slotId: 'elective2',
+          changed:
+            nextInter.elective2Theory !== prevInter.elective2Theory ||
+            nextInter.elective2Practical !== prevInter.elective2Practical,
+          filled:
+            cleanMarkForInput(nextInter.elective2Theory) !== '' ||
+            cleanMarkForInput(nextInter.elective2Practical) !== '',
+        },
+        {
+          slotId: 'elective3',
+          changed:
+            nextInter.elective3Theory !== prevInter.elective3Theory ||
+            nextInter.elective3Practical !== prevInter.elective3Practical,
+          filled:
+            cleanMarkForInput(nextInter.elective3Theory) !== '' ||
+            cleanMarkForInput(nextInter.elective3Practical) !== '',
+        },
+        {
+          slotId: 'additional',
+          changed:
+            nextInter.additionalTheory !== prevInter.additionalTheory ||
+            nextInter.additionalPractical !== prevInter.additionalPractical,
+          filled:
+            cleanMarkForInput(nextInter.additionalTheory) !== '' ||
+            cleanMarkForInput(nextInter.additionalPractical) !== '',
+        },
+        {
+          slotId: 'vocational',
+          changed:
+            nextInter.vocationalTheory !== prevInter.vocationalTheory ||
+            nextInter.vocationalPractical !== prevInter.vocationalPractical,
+          filled:
+            cleanMarkForInput(nextInter.vocationalTheory) !== '' ||
+            cleanMarkForInput(nextInter.vocationalPractical) !== '',
+        },
+      ];
+      for (const c of checks) {
+        if (c.changed) {
+          if (c.filled) slotSet.add(c.slotId);
+          else slotSet.delete(c.slotId);
+        }
+      }
+      // Also tag the currently active subject slot if it has marks filled when saved
+      const activeSlot = findInterSubjectSlot(rec, selectedSubject);
+      if (activeSlot) {
+        const hasMark =
+          cleanMarkForInput(nextInter[activeSlot.theoryKey]) !== '' ||
+          (activeSlot.practicalKey ? cleanMarkForInput(nextInter[activeSlot.practicalKey]) !== '' : false);
+        if (hasMark) slotSet.add(activeSlot.slotId);
+      }
+    } else {
+      const checks: Array<{ slotId: string; changed: boolean; filled: boolean }> = [
+        {
+          slotId: 'mil',
+          changed: nextMatric.milTheory !== prevMatric.milTheory,
+          filled: cleanMarkForInput(nextMatric.milTheory) !== '',
+        },
+        {
+          slotId: 'sil',
+          changed: nextMatric.silTheory !== prevMatric.silTheory,
+          filled: cleanMarkForInput(nextMatric.silTheory) !== '',
+        },
+        {
+          slotId: 'mat',
+          changed: nextMatric.matTheory !== prevMatric.matTheory,
+          filled: cleanMarkForInput(nextMatric.matTheory) !== '',
+        },
+        {
+          slotId: 'sci',
+          changed:
+            nextMatric.sciTheory !== prevMatric.sciTheory ||
+            nextMatric.sciPractical !== prevMatric.sciPractical,
+          filled:
+            cleanMarkForInput(nextMatric.sciTheory) !== '' ||
+            cleanMarkForInput(nextMatric.sciPractical) !== '',
+        },
+        {
+          slotId: 'ssc',
+          changed:
+            nextMatric.sscTheory !== prevMatric.sscTheory ||
+            nextMatric.sscLitAct !== prevMatric.sscLitAct ||
+            nextMatric.sscPrWork !== prevMatric.sscPrWork,
+          filled:
+            cleanMarkForInput(nextMatric.sscTheory) !== '' ||
+            cleanMarkForInput(nextMatric.sscLitAct) !== '' ||
+            cleanMarkForInput(nextMatric.sscPrWork) !== '',
+        },
+        {
+          slotId: 'eng',
+          changed: nextMatric.engTheory !== prevMatric.engTheory,
+          filled: cleanMarkForInput(nextMatric.engTheory) !== '',
+        },
+        {
+          slotId: 'opt',
+          changed:
+            nextMatric.optTheory !== prevMatric.optTheory ||
+            nextMatric.optPractical !== prevMatric.optPractical,
+          filled:
+            cleanMarkForInput(nextMatric.optTheory) !== '' ||
+            cleanMarkForInput(nextMatric.optPractical) !== '',
+        },
+        {
+          slotId: 'voc',
+          changed:
+            nextMatric.vocTheory !== prevMatric.vocTheory ||
+            nextMatric.vocPractical !== prevMatric.vocPractical,
+          filled:
+            cleanMarkForInput(nextMatric.vocTheory) !== '' ||
+            cleanMarkForInput(nextMatric.vocPractical) !== '',
+        },
+      ];
+      for (const c of checks) {
+        if (c.changed) {
+          if (c.filled) slotSet.add(c.slotId);
+          else slotSet.delete(c.slotId);
+        }
+      }
+      const activeSlot = findMatricSubjectSlot(rec, selectedSubject);
+      if (activeSlot) {
+        const hasMark =
+          cleanMarkForInput(nextMatric[activeSlot.theoryKey]) !== '' ||
+          (activeSlot.practicalKey ? cleanMarkForInput(nextMatric[activeSlot.practicalKey]) !== '' : false) ||
+          (activeSlot.litActKey ? cleanMarkForInput(nextMatric[activeSlot.litActKey]) !== '' : false) ||
+          (activeSlot.prWorkKey ? cleanMarkForInput(nextMatric[activeSlot.prWorkKey]) !== '' : false);
+        if (hasMark) slotSet.add(activeSlot.slotId);
+      }
+    }
+
+    return Array.from(slotSet).slice(0, 25);
+  };
+
   const handleSaveSingleStudent = async (rec: AdmitCardRecord) => {
     const docKey = rec.firestoreDocId || rec.id;
     setNotice(null);
     setSavingDocIds((prev) => ({ ...prev, [docKey]: true }));
     try {
+      const nextInter = draftInterByDocId[docKey] ?? getEffectiveInterDraft(rec);
+      const nextMatric = draftMatricByDocId[docKey] ?? getEffectiveMatricDraft(rec);
+      const nextTeacherSlots = computeNextTeacherEnteredSlots(rec, nextInter, nextMatric);
       const updatedRec: AdmitCardRecord = {
         ...rec,
-        interSentUp: draftInterByDocId[docKey] ?? getEffectiveInterDraft(rec),
-        matricSentUp: draftMatricByDocId[docKey] ?? getEffectiveMatricDraft(rec),
+        interSentUp: nextInter,
+        matricSentUp: nextMatric,
+        teacherEnteredSlots: nextTeacherSlots,
       };
-      await updateStudentMarksAsTeacher(updatedRec);
+      await updateStudentMarksAsTeacher(updatedRec, nextTeacherSlots);
+      void logAppActivity({
+        actorRole: 'TEACHER',
+        action: 'TEACHER_MARKS_SAVE',
+        schoolCode: selectedSchool || rec.schoolCode,
+        examType: rec.examType,
+        details: `Saved ${selectedSubject} marks for ${getDisplayStudentName(rec, 0)}`,
+        count: 1,
+      });
       setDraftInterByDocId((prev) => {
         const next = { ...prev };
         delete next[docKey];
@@ -477,13 +653,27 @@ export const TeacherMarksPortal: React.FC<TeacherMarksPortalProps> = ({
       for (const docKey of dirtyDocIds) {
         const rec = assignedStudents.find((s) => (s.firestoreDocId || s.id) === docKey);
         if (!rec) continue;
+        const nextInter = draftInterByDocId[docKey] ?? getEffectiveInterDraft(rec);
+        const nextMatric = draftMatricByDocId[docKey] ?? getEffectiveMatricDraft(rec);
+        const nextTeacherSlots = computeNextTeacherEnteredSlots(rec, nextInter, nextMatric);
         const updatedRec: AdmitCardRecord = {
           ...rec,
-          interSentUp: draftInterByDocId[docKey] ?? getEffectiveInterDraft(rec),
-          matricSentUp: draftMatricByDocId[docKey] ?? getEffectiveMatricDraft(rec),
+          interSentUp: nextInter,
+          matricSentUp: nextMatric,
+          teacherEnteredSlots: nextTeacherSlots,
         };
-        await updateStudentMarksAsTeacher(updatedRec);
+        await updateStudentMarksAsTeacher(updatedRec, nextTeacherSlots);
         savedCount += 1;
+      }
+      if (savedCount > 0) {
+        void logAppActivity({
+          actorRole: 'TEACHER',
+          action: 'TEACHER_MARKS_SAVE',
+          schoolCode: selectedSchool,
+          examType: selectedClass,
+          details: `Batch saved ${selectedSubject} marks for ${savedCount} students`,
+          count: savedCount,
+        });
       }
       setDraftInterByDocId({});
       setDraftMatricByDocId({});

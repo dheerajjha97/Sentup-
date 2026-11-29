@@ -79,7 +79,9 @@ app.post('/api/ocr-zones', async (req, res) => {
       elec1Img,
       elec2Img,
       elec3Img,
+      addl1Img,
       addl2Img,
+      addl3Img,
     } = req.body as Record<string, string | undefined>;
 
     if (!topFieldsImg) {
@@ -105,14 +107,18 @@ app.post('/api/ocr-zones', async (req, res) => {
       const e1 = elec1Img ? (await line.recognize(dataUrlToBuffer(elec1Img))).data.text : '';
       const e2 = elec2Img ? (await line.recognize(dataUrlToBuffer(elec2Img))).data.text : '';
       const e3 = elec3Img ? (await line.recognize(dataUrlToBuffer(elec3Img))).data.text : '';
+      const a1 = addl1Img ? (await line.recognize(dataUrlToBuffer(addl1Img))).data.text : '';
       const a2 = addl2Img ? (await line.recognize(dataUrlToBuffer(addl2Img))).data.text : '';
+      const a3 = addl3Img ? (await line.recognize(dataUrlToBuffer(addl3Img))).data.text : '';
       return {
         comp1Text: c1,
         comp2Text: c2,
         elec1Text: e1,
         elec2Text: e2,
         elec3Text: e3,
+        addl1Text: a1,
         addl2Text: a2,
+        addl3Text: a3,
       };
     })();
 
@@ -126,7 +132,9 @@ app.post('/api/ocr-zones', async (req, res) => {
       elec1Text: lineOut.elec1Text,
       elec2Text: lineOut.elec2Text,
       elec3Text: lineOut.elec3Text,
+      addl1Text: lineOut.addl1Text,
       addl2Text: lineOut.addl2Text,
+      addl3Text: lineOut.addl3Text,
     });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'OCR processing failed';

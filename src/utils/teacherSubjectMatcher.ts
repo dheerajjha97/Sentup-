@@ -166,7 +166,17 @@ export function isInterPracticalSubject(subjectName: string): boolean {
   ].includes(k);
 }
 
+export type InterSubjectSlotId =
+  | 'lang1'
+  | 'lang2'
+  | 'elective1'
+  | 'elective2'
+  | 'elective3'
+  | 'additional'
+  | 'vocational';
+
 export interface InterSubjectSlotMatch {
+  slotId: InterSubjectSlotId;
   slotType: 'LANG' | 'ELECTIVE' | 'ADDITIONAL' | 'VOCATIONAL';
   subjectLabel: string;
   theoryKey: keyof InterSentUpMarks;
@@ -193,6 +203,7 @@ export function findInterSubjectSlot(
     canonicalSubjectKey(record.langSubject1) === targetKey
   ) {
     return {
+      slotId: 'lang1',
       slotType: 'LANG',
       subjectLabel: eff.lang1Subject || record.langSubject1 || assignedSubject,
       theoryKey: 'lang1Marks',
@@ -207,6 +218,7 @@ export function findInterSubjectSlot(
     canonicalSubjectKey(record.langSubject2) === targetKey
   ) {
     return {
+      slotId: 'lang2',
       slotType: 'LANG',
       subjectLabel: eff.lang2Subject || record.langSubject2 || assignedSubject,
       theoryKey: 'lang2Marks',
@@ -217,6 +229,7 @@ export function findInterSubjectSlot(
   }
 
   const electiveCandidates: Array<{
+    slotId: InterSubjectSlotId;
     subj: string;
     admitSubj: string;
     theoryKey: keyof InterSentUpMarks;
@@ -224,6 +237,7 @@ export function findInterSubjectSlot(
     slotType: 'ELECTIVE' | 'ADDITIONAL' | 'VOCATIONAL';
   }> = [
     {
+      slotId: 'elective1',
       subj: eff.elective1Subject,
       admitSubj: record.compulsorySubject1,
       theoryKey: 'elective1Theory',
@@ -231,6 +245,7 @@ export function findInterSubjectSlot(
       slotType: 'ELECTIVE',
     },
     {
+      slotId: 'elective2',
       subj: eff.elective2Subject,
       admitSubj: record.compulsorySubject2,
       theoryKey: 'elective2Theory',
@@ -238,6 +253,7 @@ export function findInterSubjectSlot(
       slotType: 'ELECTIVE',
     },
     {
+      slotId: 'elective3',
       subj: eff.elective3Subject,
       admitSubj: record.compulsorySubject3,
       theoryKey: 'elective3Theory',
@@ -245,6 +261,7 @@ export function findInterSubjectSlot(
       slotType: 'ELECTIVE',
     },
     {
+      slotId: 'additional',
       subj: eff.additionalSubject,
       admitSubj: record.additionalSubject,
       theoryKey: 'additionalTheory',
@@ -252,6 +269,7 @@ export function findInterSubjectSlot(
       slotType: 'ADDITIONAL',
     },
     {
+      slotId: 'vocational',
       subj: eff.vocationalSubject,
       admitSubj: '',
       theoryKey: 'vocationalTheory',
@@ -268,6 +286,7 @@ export function findInterSubjectSlot(
       const label = (cand.subj && cand.subj !== '---' ? cand.subj : cand.admitSubj) || assignedSubject;
       const prac = isInterPracticalSubject(label);
       return {
+        slotId: cand.slotId,
         slotType: cand.slotType,
         subjectLabel: label,
         theoryKey: cand.theoryKey,
@@ -282,7 +301,18 @@ export function findInterSubjectSlot(
   return null;
 }
 
+export type MatricSubjectSlotId =
+  | 'mil'
+  | 'sil'
+  | 'mat'
+  | 'sci'
+  | 'ssc'
+  | 'eng'
+  | 'opt'
+  | 'voc';
+
 export interface MatricSubjectSlotMatch {
+  slotId: MatricSubjectSlotId;
   label: string;
   theoryKey: keyof MatricSentUpMarks;
   practicalKey?: keyof MatricSentUpMarks;
@@ -308,6 +338,7 @@ export function findMatricSubjectSlot(
 
   if (k === lang1Key || k === 'hindi' || /mil/i.test(assignedSubject)) {
     return {
+      slotId: 'mil',
       label: record.langSubject1 || 'MIL (Hindi)',
       theoryKey: 'milTheory',
       maxTheory: 100,
@@ -315,6 +346,7 @@ export function findMatricSubjectSlot(
   }
   if (k === lang2Key || k === 'sanskrit' || k === 'urdu' || /sil/i.test(assignedSubject)) {
     return {
+      slotId: 'sil',
       label: record.langSubject2 || 'SIL (Sanskrit / Urdu)',
       theoryKey: 'silTheory',
       maxTheory: 100,
@@ -322,6 +354,7 @@ export function findMatricSubjectSlot(
   }
   if (k === 'mathematics') {
     return {
+      slotId: 'mat',
       label: 'Mathematics',
       theoryKey: 'matTheory',
       maxTheory: 100,
@@ -329,6 +362,7 @@ export function findMatricSubjectSlot(
   }
   if (k === 'science') {
     return {
+      slotId: 'sci',
       label: 'Science',
       theoryKey: 'sciTheory',
       practicalKey: 'sciPractical',
@@ -338,6 +372,7 @@ export function findMatricSubjectSlot(
   }
   if (k === 'social science') {
     return {
+      slotId: 'ssc',
       label: 'Social Science',
       theoryKey: 'sscTheory',
       litActKey: 'sscLitAct',
@@ -348,6 +383,7 @@ export function findMatricSubjectSlot(
   }
   if (k === 'english') {
     return {
+      slotId: 'eng',
       label: 'English',
       theoryKey: 'engTheory',
       maxTheory: 100,
@@ -355,6 +391,7 @@ export function findMatricSubjectSlot(
   }
   if (addlKey && k === addlKey) {
     return {
+      slotId: 'opt',
       label: record.additionalSubject || 'Optional Subject',
       theoryKey: 'optTheory',
       practicalKey: 'optPractical',
@@ -364,6 +401,7 @@ export function findMatricSubjectSlot(
   }
   if (/vocational|voc/i.test(assignedSubject)) {
     return {
+      slotId: 'voc',
       label: 'Vocational Subject',
       theoryKey: 'vocTheory',
       practicalKey: 'vocPractical',

@@ -9,7 +9,6 @@ import {
   Trash2,
   Edit3,
   Plus,
-  User as UserIcon,
   Square,
   RotateCcw,
   ChevronLeft,
@@ -92,17 +91,28 @@ import {
   subscribeToClerkAssignedStudents,
   AdminFeatureFlags,
   AdminFeatureOverrideRecord,
+  CloudWorkspaceSettings,
   DEFAULT_ADMIN_FEATURE_FLAGS,
   SchoolFeaturePolicyRecord,
   isSuperAdminUserEmail,
+  logAppActivity,
   normalizePolicySchoolCode,
   registerAdminAccountLogin,
+  saveUserWorkspaceSettings,
   subscribeToGlobalFeatureFlags,
   subscribeToMyAdminFeatureOverride,
   subscribeToSchoolFeaturePoliciesByCodes,
+  subscribeToUserWorkspaceSettings,
   upsertAdminSchoolRegistryEntries,
   User,
 } from './firebase';
+import {
+  LetterClassMode,
+  STORAGE_KEY_10TH,
+  STORAGE_KEY_12TH,
+  SavedLetterProfile,
+  loadSavedProfile,
+} from './utils/letterPadProfile';
 import { StudentDetailModal } from './components/StudentDetailModal';
 import { SummaryAnalyticsView } from './components/SummaryAnalyticsView';
 import { ManualEntryModal } from './components/ManualEntryModal';
@@ -262,6 +272,17 @@ export default function App() {
   ownerClerkAssignmentsRef.current = ownerClerkAssignments;
   const pendingRoleRef = useRef<PortalRole | null>(null);
   const lastAutoSyncKeyRef = useRef<string>('');
+  const pendingSyncMapRef = useRef<Map<string, AdmitCardRecord>>(new Map());
+  const syncTimerRef = useRef<number | null>(null);
+  const marksActivityCountRef = useRef<number>(0);
+  const marksActivityTimerRef = useRef<number | null>(null);
+  const workspaceSaveTimerRef = useRef<number | null>(null);
+  const activePortalRoleRef = useRef<PortalRole | null>(activePortalRole);
+  activePortalRoleRef.current = activePortalRole;
+  const activeModuleRef = useRef<SchoolModule>(activeModule);
+  activeModuleRef.current = activeModule;
+  const schoolFilterRef = useRef<string>(filters.schoolCode);
+  schoolFilterRef.current = filters.schoolCode;
 
   const [schoolCodeRules, setSchoolCodeRules] = useState<Record<string, SchoolCodeRule>>(() =>
     loadSchoolCodeRules()
@@ -269,11 +290,70 @@ export default function App() {
   const [schoolCodePairs, setSchoolCodePairs] = useState<SchoolCodePair[]>(() =>
     loadSchoolCodePairs()
   );
+  const [cloudLetterPad12th, setCloudLetterPad12th] = useState<SavedLetterProfile>(() =>
+    loadSavedProfile('INTERMEDIATE')
+  );
+  const [cloudLetterPad10th, setCloudLetterPad10th] = useState<SavedLetterProfile>(() =>
+    loadSavedProfile('MATRIC')
+  );
+
+  const schoolCodeRulesRef = useRef<Record<string, SchoolCodeRule>>(schoolCodeRules);
+  schoolCodeRulesRef.current = schoolCodeRules;
+  const schoolCodePairsRef = useRef<SchoolCodePair[]>(schoolCodePairs);
+  schoolCodePairsRef.current = schoolCodePairs;
+  const cloudLetterPad12thRef = useRef<SavedLetterProfile>(cloudLetterPad12th);
+  cloudLetterPad12thRef.current = cloudLetterPad12th;
+  const cloudLetterPad10thRef = useRef<SavedLetterProfile>(cloudLetterPad10th);
+  cloudLetterPad10thRef.current = cloudLetterPad10th;
+
   const [pendingUploadReview, setPendingUploadReview] = useState<{
     batchRecords: AdmitCardRecord[];
     analysis: UploadBatchAnalysis;
     fileNames: string[];
   } | null>(null);
+
+  const persistWorkspaceSettingsToCloud = (
+    overrides?: Partial<CloudWorkspaceSettings>,
+    immediate = false
+  ) => {
+    if (!auth.currentUser || activePortalRoleRef.current !== 'ADMIN') return;
+    const payload: CloudWorkspaceSettings = {
+      letterPad12th: overrides?.letterPad12th || cloudLetterPad12thRef.current,
+      letterPad10th: overrides?.letterPad10th || cloudLetterPad10thRef.current,
+      schoolCodeRules: overrides?.schoolCodeRules || schoolCodeRulesRef.current,
+      schoolCodePairs: overrides?.schoolCodePairs || schoolCodePairsRef.current,
+    };
+
+    if (workspaceSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceSaveTimerRef.current);
+      workspaceSaveTimerRef.current = null;
+    }
+
+    if (immediate) {
+      saveUserWorkspaceSettings(payload).catch((err) => {
+        console.warn('Workspace cloud save warning:', err);
+      });
+    } else {
+      workspaceSaveTimerRef.current = window.setTimeout(() => {
+        workspaceSaveTimerRef.current = null;
+        saveUserWorkspaceSettings(payload).catch((err) => {
+          console.warn('Workspace cloud save warning:', err);
+        });
+      }, 700);
+    }
+  };
+
+  const handleCloudLetterPadChange = (mode: LetterClassMode, profile: SavedLetterProfile) => {
+    if (mode === 'INTERMEDIATE') {
+      cloudLetterPad12thRef.current = profile;
+      setCloudLetterPad12th(profile);
+      persistWorkspaceSettingsToCloud({ letterPad12th: profile }, false);
+    } else {
+      cloudLetterPad10thRef.current = profile;
+      setCloudLetterPad10th(profile);
+      persistWorkspaceSettingsToCloud({ letterPad10th: profile }, false);
+    }
+  };
 
   const handleUpdateSchoolCodeRule = (code: string, lock: SchoolCodeClassLock) => {
     const norm = normalizeSchoolCode(code);
@@ -287,14 +367,96 @@ export default function App() {
           updatedAt: new Date().toISOString(),
         },
       };
+      schoolCodeRulesRef.current = next;
       saveSchoolCodeRules(next);
+      persistWorkspaceSettingsToCloud({ schoolCodeRules: next }, true);
+      void logAppActivity({
+        actorRole: 'ADMIN',
+        action: 'SETTINGS_SAVE',
+        schoolCode: norm,
+        details: `Updated School Code ${norm} class lock to ${lock}`,
+      });
       return next;
     });
   };
 
   const handleSaveSchoolCodePairs = (pairs: SchoolCodePair[]) => {
+    schoolCodePairsRef.current = pairs;
     setSchoolCodePairs(pairs);
     saveSchoolCodePairs(pairs);
+    persistWorkspaceSettingsToCloud({ schoolCodePairs: pairs }, true);
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'SETTINGS_SAVE',
+      details: `Updated 10th/12th School Code Pairs (${pairs.length} pairs)`,
+      count: pairs.length,
+    });
+  };
+
+  const flushPendingStudentSync = () => {
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    if (!auth.currentUser || activePortalRoleRef.current !== 'ADMIN') {
+      pendingSyncMapRef.current.clear();
+      return;
+    }
+    const batch = Array.from(pendingSyncMapRef.current.values());
+    if (batch.length === 0) return;
+    pendingSyncMapRef.current.clear();
+
+    setCloudStatus('syncing');
+    syncAllStudentsToFirestore(
+      batch,
+      ownerAssignmentsRef.current,
+      ownerClerkAssignmentsRef.current
+    )
+      .then(() => setCloudStatus('synced'))
+      .catch(() => setCloudStatus('error'));
+  };
+
+  const queueChangedStudentsForSync = (changedList: AdmitCardRecord[], isMarksEdit = false) => {
+    if (changedList.length === 0 || !auth.currentUser || activePortalRoleRef.current !== 'ADMIN') {
+      return;
+    }
+    for (const rec of changedList) {
+      pendingSyncMapRef.current.set(rec.id, rec);
+    }
+    setCloudStatus('syncing');
+
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+    }
+    syncTimerRef.current = window.setTimeout(() => {
+      flushPendingStudentSync();
+    }, 450);
+
+    if (isMarksEdit) {
+      marksActivityCountRef.current += changedList.length;
+      if (marksActivityTimerRef.current !== null) {
+        window.clearTimeout(marksActivityTimerRef.current);
+      }
+      const sampleSchool = changedList[0]?.schoolCode || changedList[0]?.rollCode || '';
+      const sampleExam =
+        changedList[0]?.examType ||
+        (activeModuleRef.current === 'INTERMEDIATE' ? 'INTERMEDIATE (+2)' : 'MATRIC (10th)');
+      marksActivityTimerRef.current = window.setTimeout(() => {
+        const editedTotal = marksActivityCountRef.current;
+        marksActivityCountRef.current = 0;
+        marksActivityTimerRef.current = null;
+        if (editedTotal > 0) {
+          void logAppActivity({
+            actorRole: 'ADMIN',
+            action: 'MARKS_EDIT',
+            schoolCode: sampleSchool,
+            examType: sampleExam,
+            details: `Updated marks/records in ${sampleExam} (${editedTotal} save ops)`,
+            count: editedTotal,
+          });
+        }
+      }, 4000);
+    }
   };
 
   const handleSwitchTab = (
@@ -345,6 +507,66 @@ export default function App() {
     return () => {
       window.removeEventListener('popstate', syncRoute);
       window.removeEventListener('hashchange', syncRoute);
+    };
+  }, []);
+
+  // Flush pending debounced student sync before tab hide/unload & log all Excel/PDF/ZIP downloads
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingStudentSync();
+      }
+    };
+    const handleBeforeUnload = () => {
+      flushPendingStudentSync();
+    };
+    const handleReportDownload = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        kind?: 'EXCEL' | 'PDF' | 'ZIP';
+        filename?: string;
+        title?: string;
+        schoolCode?: string;
+        examType?: string;
+        count?: number;
+      }>).detail;
+      if (!detail || !auth.currentUser) return;
+      const role = activePortalRoleRef.current;
+      const actorRole = role === 'CLERK' ? 'CLERK' : role === 'TEACHER' ? 'TEACHER' : 'ADMIN';
+      const action =
+        detail.kind === 'ZIP'
+          ? 'ZIP_DOWNLOAD'
+          : detail.kind === 'PDF'
+          ? 'PDF_DOWNLOAD'
+          : 'EXCEL_DOWNLOAD';
+      const inferredExam =
+        detail.examType ||
+        (/10th|matric/i.test(detail.filename || '')
+          ? 'MATRIC (10th)'
+          : /12th|inter/i.test(detail.filename || '')
+          ? 'INTERMEDIATE (+2)'
+          : activeModuleRef.current === 'INTERMEDIATE'
+          ? 'INTERMEDIATE (+2)'
+          : 'MATRIC (10th)');
+      const inferredSchool =
+        detail.schoolCode ||
+        (schoolFilterRef.current && schoolFilterRef.current !== 'ALL' ? schoolFilterRef.current : '');
+      void logAppActivity({
+        actorRole,
+        action,
+        schoolCode: inferredSchool,
+        examType: inferredExam,
+        details: `Downloaded ${detail.kind || 'REPORT'}: ${detail.filename || detail.title || 'Report'}`,
+        count: detail.count || 0,
+      });
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('bseb-report-download', handleReportDownload);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('bseb-report-download', handleReportDownload);
     };
   }, []);
 
@@ -443,27 +665,13 @@ export default function App() {
       unsubscribeStudents = subscribeToUserStudents(firebaseUser, (cloudRecords) => {
         setRecordsState((prev) => {
           const normalizeId = (id: string) => (id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-          const mediaById = new Map(
-            prev
-              .filter((r) => !r.ownerId || r.ownerId === firebaseUser.uid)
-              .map((r) => [
-                normalizeId(r.id),
-                {
-                  photoDataUrl: r.photoDataUrl,
-                  signatureDataUrl: r.signatureDataUrl,
-                  pagePreviewDataUrl: r.pagePreviewDataUrl,
-                },
-              ])
-          );
 
           const recordMap = new Map<string, AdmitCardRecord>();
           for (const cr of cloudRecords) {
             const normKey = normalizeId(cr.id);
-            const media = mediaById.get(normKey) || mediaById.get(cr.id);
             recordMap.set(normKey, {
               ...cr,
               id: normKey,
-              ...media,
             });
           }
 
@@ -498,6 +706,53 @@ export default function App() {
         console.warn('Admin account directory sync warning:', err);
       });
 
+      const unsubscribeWorkspaceSettings = subscribeToUserWorkspaceSettings(
+        firebaseUser,
+        (cloudSettings) => {
+          if (cloudSettings) {
+            schoolCodeRulesRef.current = cloudSettings.schoolCodeRules;
+            setSchoolCodeRules(cloudSettings.schoolCodeRules);
+            saveSchoolCodeRules(cloudSettings.schoolCodeRules);
+
+            schoolCodePairsRef.current = cloudSettings.schoolCodePairs;
+            setSchoolCodePairs(cloudSettings.schoolCodePairs);
+            saveSchoolCodePairs(cloudSettings.schoolCodePairs);
+
+            cloudLetterPad12thRef.current = cloudSettings.letterPad12th;
+            setCloudLetterPad12th(cloudSettings.letterPad12th);
+            try {
+              window.localStorage.setItem(
+                STORAGE_KEY_12TH,
+                JSON.stringify(cloudSettings.letterPad12th)
+              );
+            } catch {
+              // ignore storage limits
+            }
+
+            cloudLetterPad10thRef.current = cloudSettings.letterPad10th;
+            setCloudLetterPad10th(cloudSettings.letterPad10th);
+            try {
+              window.localStorage.setItem(
+                STORAGE_KEY_10TH,
+                JSON.stringify(cloudSettings.letterPad10th)
+              );
+            } catch {
+              // ignore storage limits
+            }
+          } else {
+            // Seed initial cloud workspace settings from current local profiles & rules
+            saveUserWorkspaceSettings({
+              letterPad12th: cloudLetterPad12thRef.current,
+              letterPad10th: cloudLetterPad10thRef.current,
+              schoolCodeRules: schoolCodeRulesRef.current,
+              schoolCodePairs: schoolCodePairsRef.current,
+            }).catch((err) => {
+              console.warn('Initial workspace settings seed warning:', err);
+            });
+          }
+        }
+      );
+
       const unsubscribeGlobalFlags = subscribeToGlobalFeatureFlags((flags) => {
         setGlobalFeatureFlags(flags);
       });
@@ -510,6 +765,7 @@ export default function App() {
         if (unsubscribeStudents) unsubscribeStudents();
         if (unsubscribeOwnerAssignments) unsubscribeOwnerAssignments();
         if (unsubscribeOwnerClerks) unsubscribeOwnerClerks();
+        unsubscribeWorkspaceSettings();
         unsubscribeGlobalFlags();
         unsubscribeMyOverride();
       };
@@ -872,21 +1128,18 @@ export default function App() {
     );
   }, [activePortalRole, firebaseUser, records, ownerAssignments, ownerClerkAssignments]);
 
-  // Wrapper that updates local state and persists changes to Firebase Firestore
+  // Wrapper that updates local state and persists ONLY changed student records to Firestore (debounced batch)
   const setRecords = (
     updater: AdmitCardRecord[] | ((prev: AdmitCardRecord[]) => AdmitCardRecord[])
   ) => {
     setRecordsState((prev) => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
-      if (auth.currentUser && activePortalRole === 'ADMIN') {
-        setCloudStatus('syncing');
-        syncAllStudentsToFirestore(
-          next,
-          ownerAssignmentsRef.current,
-          ownerClerkAssignmentsRef.current
-        )
-          .then(() => setCloudStatus('synced'))
-          .catch(() => setCloudStatus('error'));
+      if (auth.currentUser && activePortalRoleRef.current === 'ADMIN') {
+        const prevById = new Map(prev.map((r) => [r.id, r]));
+        const changed = next.filter((rec) => prevById.get(rec.id) !== rec);
+        if (changed.length > 0) {
+          queueChangedStudentsForSync(changed, true);
+        }
       }
       return next;
     });
@@ -906,6 +1159,14 @@ export default function App() {
       nextAssignments,
       ownerClerkAssignmentsRef.current
     );
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'STAFF_ASSIGN',
+      schoolCode: saved.schoolCode,
+      examType: saved.assignedClasses.join(', '),
+      details: `Saved Teacher ${saved.teacherName} (${saved.teacherEmail}) for ${saved.assignedSubjects.join(', ')}`,
+      count: 1,
+    });
   };
 
   const handleSaveMultipleTeacherAssignments = async (
@@ -920,14 +1181,23 @@ export default function App() {
     }
     ownerAssignmentsRef.current = nextAssignments;
     setOwnerAssignments(nextAssignments);
-    return syncTeacherAccessToOwnerStudents(
+    const updatedCount = await syncTeacherAccessToOwnerStudents(
       recordsRef.current,
       nextAssignments,
       ownerClerkAssignmentsRef.current
     );
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'STAFF_ASSIGN',
+      schoolCode: inputs[0]?.schoolCode || '',
+      details: `Saved ${inputs.length} Teacher assignment(s)`,
+      count: inputs.length,
+    });
+    return updatedCount;
   };
 
   const handleDeleteTeacherAssignment = async (assignmentId: string) => {
+    const target = ownerAssignmentsRef.current.find((a) => a.id === assignmentId);
     await deleteTeacherAssignmentFromFirestore(assignmentId);
     const nextAssignments = ownerAssignmentsRef.current.filter((a) => a.id !== assignmentId);
     ownerAssignmentsRef.current = nextAssignments;
@@ -937,6 +1207,13 @@ export default function App() {
       nextAssignments,
       ownerClerkAssignmentsRef.current
     );
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'STAFF_ASSIGN',
+      schoolCode: target?.schoolCode || '',
+      details: `Removed Teacher assignment: ${target?.teacherEmail || assignmentId}`,
+      count: 1,
+    });
   };
 
   const handleSaveClerkAssignment = async (
@@ -953,6 +1230,14 @@ export default function App() {
       ownerAssignmentsRef.current,
       nextClerks
     );
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'STAFF_ASSIGN',
+      schoolCode: saved.schoolCode,
+      examType: saved.assignedClasses.join(', '),
+      details: `Saved Print Clerk ${saved.clerkName} (${saved.clerkEmail})`,
+      count: 1,
+    });
   };
 
   const handleSaveMultipleClerkAssignments = async (
@@ -967,14 +1252,23 @@ export default function App() {
     }
     ownerClerkAssignmentsRef.current = nextClerks;
     setOwnerClerkAssignments(nextClerks);
-    return syncTeacherAccessToOwnerStudents(
+    const updatedCount = await syncTeacherAccessToOwnerStudents(
       recordsRef.current,
       ownerAssignmentsRef.current,
       nextClerks
     );
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'STAFF_ASSIGN',
+      schoolCode: inputs[0]?.schoolCode || '',
+      details: `Saved ${inputs.length} Print Clerk assignment(s)`,
+      count: inputs.length,
+    });
+    return updatedCount;
   };
 
   const handleDeleteClerkAssignment = async (assignmentId: string) => {
+    const target = ownerClerkAssignmentsRef.current.find((c) => c.id === assignmentId);
     await deleteClerkAssignmentFromFirestore(assignmentId);
     const nextClerks = ownerClerkAssignmentsRef.current.filter((c) => c.id !== assignmentId);
     ownerClerkAssignmentsRef.current = nextClerks;
@@ -984,6 +1278,13 @@ export default function App() {
       ownerAssignmentsRef.current,
       nextClerks
     );
+    void logAppActivity({
+      actorRole: 'ADMIN',
+      action: 'STAFF_ASSIGN',
+      schoolCode: target?.schoolCode || '',
+      details: `Removed Print Clerk assignment: ${target?.clerkEmail || assignmentId}`,
+      count: 1,
+    });
   };
 
   const handleResyncAllTeacherAccess = async (): Promise<number> => {
@@ -1005,6 +1306,11 @@ export default function App() {
       if (role === 'ADMIN') {
         setActiveTab('dashboard');
       }
+      void logAppActivity({
+        actorRole: role,
+        action: 'LOGIN',
+        details: `Signed in as ${role} (${signedInUser.email || ''})`,
+      });
     } catch (err: unknown) {
       pendingRoleRef.current = null;
       const rawMsg = err instanceof Error ? err.message : 'Sign-in failed';
@@ -1023,6 +1329,7 @@ export default function App() {
   };
 
   const handleFirebaseSignOut = async () => {
+    flushPendingStudentSync();
     if (firebaseUser) {
       clearSavedPortalRole(firebaseUser.uid);
     }
@@ -1051,13 +1358,29 @@ export default function App() {
     });
 
     if (auth.currentUser) {
-      for (const rec of recordsToSave) {
-        upsertStudentInFirestore(
-          rec,
-          ownerAssignmentsRef.current,
-          ownerClerkAssignmentsRef.current
-        ).catch(console.error);
-      }
+      setCloudStatus('syncing');
+      syncAllStudentsToFirestore(
+        recordsToSave,
+        ownerAssignmentsRef.current,
+        ownerClerkAssignmentsRef.current
+      )
+        .then(() => setCloudStatus('synced'))
+        .catch((err) => {
+          console.error('Batch upload Firestore sync error:', err);
+          setCloudStatus('error');
+        });
+
+      const sampleSchool = recordsToSave[0]?.schoolCode || recordsToSave[0]?.rollCode || '';
+      const sampleExam = recordsToSave[0]?.examType || '';
+      const sampleFile = recordsToSave[0]?.sourceFileName || 'Admit Card PDF';
+      void logAppActivity({
+        actorRole: 'ADMIN',
+        action: 'PDF_UPLOAD',
+        schoolCode: sampleSchool,
+        examType: sampleExam,
+        details: `Uploaded & saved ${recordsToSave.length} student admit cards from ${sampleFile}`,
+        count: recordsToSave.length,
+      });
     }
 
     if (autoSwitchModule) {
@@ -1277,10 +1600,20 @@ export default function App() {
     }));
     if (auth.currentUser && toRemove.length > 0) {
       await clearAllUserStudentsFromFirestore(toRemove);
+      void logAppActivity({
+        actorRole: 'ADMIN',
+        action: 'BULK_DELETE',
+        schoolCode: toRemove[0]?.schoolCode || toRemove[0]?.rollCode || '',
+        examType: isInter ? 'INTERMEDIATE (+2)' : 'MATRIC (10th)',
+        details: `Cleared ${toRemove.length} ${isInter ? '12th Intermediate' : '10th Matric'} students`,
+        count: toRemove.length,
+      });
     }
   };
 
   const handleDeleteRecord = async (id: string) => {
+    const target = recordsRef.current.find((r) => r.id === id);
+    pendingSyncMapRef.current.delete(id);
     setRecordsState((prev) =>
       prev
         .filter((r) => r.id !== id)
@@ -1291,6 +1624,14 @@ export default function App() {
     );
     if (auth.currentUser) {
       await deleteStudentFromFirestore(id);
+      void logAppActivity({
+        actorRole: 'ADMIN',
+        action: 'STUDENT_DELETE',
+        schoolCode: target?.schoolCode || target?.rollCode || '',
+        examType: target?.examType || '',
+        details: `Deleted student ${target?.studentName || id} (${target?.registrationNo || ''})`,
+        count: 1,
+      });
     }
   };
 
@@ -1313,6 +1654,14 @@ export default function App() {
         ownerAssignmentsRef.current,
         ownerClerkAssignmentsRef.current
       ).catch(console.error);
+      void logAppActivity({
+        actorRole: 'ADMIN',
+        action: 'STUDENT_EDIT',
+        schoolCode: updated.schoolCode || updated.rollCode || '',
+        examType: updated.examType,
+        details: `Edited student ${updated.studentName} (${updated.registrationNo || updated.id})`,
+        count: 1,
+      });
     }
   };
 
@@ -1336,6 +1685,7 @@ export default function App() {
   };
 
   const handleUpdateModuleRecords = (updatedModuleRecords: AdmitCardRecord[]) => {
+    // setRecords automatically diffs and debounces ONLY changed records to Firestore (no double-sync!)
     setRecords((prev) => {
       const isInter = activeModule === 'INTERMEDIATE';
       const otherRecords = prev.filter((r) =>
@@ -1343,13 +1693,6 @@ export default function App() {
       );
       return [...otherRecords, ...updatedModuleRecords];
     });
-    if (auth.currentUser) {
-      syncAllStudentsToFirestore(
-        updatedModuleRecords,
-        ownerAssignmentsRef.current,
-        ownerClerkAssignmentsRef.current
-      ).catch(console.error);
-    }
   };
 
   const handleAddManualRecord = (newRecord: AdmitCardRecord) => {
@@ -1371,6 +1714,14 @@ export default function App() {
         ownerAssignmentsRef.current,
         ownerClerkAssignmentsRef.current
       ).catch(console.error);
+      void logAppActivity({
+        actorRole: 'ADMIN',
+        action: 'STUDENT_ADD',
+        schoolCode: newRecord.schoolCode || newRecord.rollCode || '',
+        examType: newRecord.examType,
+        details: `Added student manually: ${newRecord.studentName} (${newRecord.registrationNo || newRecord.id})`,
+        count: 1,
+      });
     }
   };
 
@@ -2761,7 +3112,13 @@ export default function App() {
             allowPdfDownload={effectiveAdminFeatures.pdfDownload}
           />
         ) : activeTab === 'letterpad' && effectiveAdminFeatures.letterPadAndLifafa ? (
-          <IntermediateLetterPadView records={records} initialClassMode={activeModule} />
+          <IntermediateLetterPadView
+            records={records}
+            initialClassMode={activeModule}
+            cloudProfile12th={cloudLetterPad12th}
+            cloudProfile10th={cloudLetterPad10th}
+            onCloudProfileChange={handleCloudLetterPadChange}
+          />
         ) : activeTab === 'teachers' && effectiveAdminFeatures.teacherClerkManagement ? (
           <TeacherManagementView
             records={records}
@@ -2913,21 +3270,12 @@ export default function App() {
                     key={rec.id}
                     className="rounded-2xl border border-indigo-100 bg-white p-3.5 shadow-xs space-y-2.5 transition-all"
                   >
-                    {/* Top Row: Photo + Name + Serial No */}
+                    {/* Top Row: Initial Avatar + Name + Serial No */}
                     <div className="flex items-start justify-between gap-2.5">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        {rec.photoDataUrl ? (
-                          <img
-                            src={rec.photoDataUrl}
-                            alt={`${rec.studentName} photo`}
-                            referrerPolicy="no-referrer"
-                            className="h-12 w-10 rounded-xl border border-slate-200 object-cover shrink-0"
-                          />
-                        ) : (
-                          <div className="flex h-12 w-10 items-center justify-center rounded-xl border border-indigo-100 bg-indigo-50 text-indigo-600 font-bold text-xs shrink-0">
-                            {rec.studentName ? rec.studentName.charAt(0) : '#'}
-                          </div>
-                        )}
+                        <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-100 bg-indigo-50 text-indigo-700 font-bold text-xs shrink-0">
+                          {rec.studentName ? rec.studentName.charAt(0).toUpperCase() : '#'}
+                        </div>
                         <div className="min-w-0">
                           <div className="font-bold text-sm text-slate-900 truncate">
                             {rec.studentName || 'Unnamed Student'}
@@ -3024,7 +3372,6 @@ export default function App() {
                   <thead className="border-b border-indigo-100 bg-[#F3F5FC] text-[11px] font-semibold text-indigo-950">
                     <tr>
                       <th className="px-3 py-3 text-center w-10">#</th>
-                      <th className="px-3 py-3 w-24">Photo / Sign</th>
                       <th className="px-3 py-3">BSEB Unique ID &amp; Reg. No</th>
                       <th className="px-3 py-3">Student &amp; Parents Name</th>
                       <th className="px-3 py-3">Stream &amp; School Code</th>
@@ -3047,31 +3394,6 @@ export default function App() {
                         <tr key={rec.id} className="hover:bg-indigo-50/40 transition-colors">
                           <td className="px-3 py-2.5 text-center font-mono tabular-nums font-semibold text-slate-600">
                             {rec.serialNo}
-                          </td>
-
-                          <td className="px-3 py-2.5">
-                            <div className="flex items-center gap-1.5">
-                              {rec.photoDataUrl ? (
-                                <img
-                                  src={rec.photoDataUrl}
-                                  alt={`${rec.studentName} photo`}
-                                  referrerPolicy="no-referrer"
-                                  className="h-11 w-9 rounded border border-slate-200 bg-white object-contain shrink-0"
-                                />
-                              ) : (
-                                <div className="flex h-11 w-9 items-center justify-center rounded border border-slate-200 bg-slate-50 text-slate-400 shrink-0">
-                                  <UserIcon className="h-4 w-4" />
-                                </div>
-                              )}
-                              {rec.signatureDataUrl && (
-                                <img
-                                  src={rec.signatureDataUrl}
-                                  alt={`${rec.studentName} signature`}
-                                  referrerPolicy="no-referrer"
-                                  className="h-6 w-12 rounded border border-slate-200 bg-white object-contain shrink-0 hidden xl:block"
-                                />
-                              )}
-                            </div>
                           </td>
 
                           <td className="px-3 py-2.5 whitespace-nowrap">
@@ -3539,14 +3861,30 @@ export default function App() {
         onClose={() => setIsSettingsOpen(false)}
         onSwitchTab={handleSwitchTab}
         allowRandomMarksGenerator={effectiveAdminFeatures.randomMarksGenerator}
+        teacherAssignments={ownerAssignments}
+        onRandomMarksApplied={(summary) => {
+          void logAppActivity({
+            actorRole: 'ADMIN',
+            action: 'RANDOM_MARKS_RUN',
+            schoolCode: filters.schoolCode !== 'ALL' ? filters.schoolCode : '',
+            examType: activeModule === 'INTERMEDIATE' ? 'INTERMEDIATE (+2)' : 'MATRIC (10th)',
+            details: `Random Marks (${summary.preset}) applied to ${summary.updatedCount} students (Teacher slots skipped: ${summary.skippedTeacherSlots}, Manual skipped: ${summary.skippedManualSlots})`,
+            count: summary.updatedCount,
+          });
+        }}
         onUpdateRecords={(updated) => {
+          const prevById = new Map(recordsRef.current.map((r) => [r.id, r]));
+          const changed = updated.filter((r) => prevById.get(r.id) !== r);
           setRecordsState(updated);
-          if (auth.currentUser && activePortalRole === 'ADMIN') {
+          if (auth.currentUser && activePortalRole === 'ADMIN' && changed.length > 0) {
+            setCloudStatus('syncing');
             syncAllStudentsToFirestore(
-              updated,
+              changed,
               ownerAssignmentsRef.current,
               ownerClerkAssignmentsRef.current
-            ).catch(console.error);
+            )
+              .then(() => setCloudStatus('synced'))
+              .catch(() => setCloudStatus('error'));
           }
         }}
       />

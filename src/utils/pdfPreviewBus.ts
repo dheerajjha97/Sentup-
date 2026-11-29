@@ -66,8 +66,19 @@ export function deliverGeneratedPdf(
     return;
   }
 
-  if (listeners.size === 0) {
+  const triggerPdfSave = () => {
     doc.save(safeFilename);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('bseb-report-download', {
+          detail: { kind: 'PDF', filename: safeFilename, title },
+        })
+      );
+    }
+  };
+
+  if (listeners.size === 0) {
+    triggerPdfSave();
     return;
   }
 
@@ -82,14 +93,12 @@ export function deliverGeneratedPdf(
       filename: safeFilename,
       totalPages,
       pdfBytes,
-      downloadFullPdf: () => {
-        doc.save(safeFilename);
-      },
+      downloadFullPdf: triggerPdfSave,
     };
 
     listeners.forEach((listener) => listener(request));
   } catch (err) {
     console.error('Failed to prepare PDF preview, falling back to direct download:', err);
-    doc.save(safeFilename);
+    triggerPdfSave();
   }
 }

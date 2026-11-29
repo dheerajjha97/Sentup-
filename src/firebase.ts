@@ -19,6 +19,8 @@ import {
   collection,
   query,
   where,
+  orderBy,
+  limit,
   onSnapshot,
   serverTimestamp,
   Timestamp,
@@ -39,6 +41,12 @@ import {
   computeAssignedTeacherEmailsForStudent,
   normalizeSchoolCode,
 } from './utils/teacherSubjectMatcher';
+import {
+  DEFAULT_PROFILE_10TH,
+  DEFAULT_PROFILE_12TH,
+  SavedLetterProfile,
+} from './utils/letterPadProfile';
+import { SchoolCodePair, SchoolCodeRule } from './utils/schoolCodeGuard';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -197,6 +205,14 @@ export function buildStudentFirestorePayload(
     )
   ).slice(0, 30);
 
+  const sanitizedTeacherSlots = Array.from(
+    new Set(
+      (record.teacherEnteredSlots ?? [])
+        .map((s) => clampStr(s, 40).toLowerCase())
+        .filter((s) => s.length >= 1)
+    )
+  ).slice(0, 25);
+
   return {
     ownerId: clampStr(ownerId, 128),
     serialNo: Math.max(0, Math.min(100000, Number(record.serialNo) || 1)),
@@ -235,8 +251,13 @@ export function buildStudentFirestorePayload(
     matricSentUp: sanitizeMatricSentUpForFirestore(record),
     assignedTeacherEmails: sanitizedEmails,
     assignedClerkEmails: sanitizedClerkEmails,
+    teacherEnteredSlots: sanitizedTeacherSlots,
   };
 }
+
+// In-memory cache of student doc createdAt timestamps (populated by live subscription)
+// so single/batch edits preserve immutable createdAt without N sequential getDoc calls.
+const studentCreatedAtCache = new Map<string, Timestamp>();
 
 export async function upsertStudentInFirestore(
   record: AdmitCardRecord,
@@ -262,18 +283,24 @@ export async function upsertStudentInFirestore(
     computedClerkEmails
   );
 
-  let exists = false;
-  let existingCreatedAt: Timestamp | null = null;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-    if (exists) {
-      const rawCreatedAt = snap.data()?.createdAt;
-      existingCreatedAt = rawCreatedAt instanceof Timestamp ? rawCreatedAt : null;
+  let existingCreatedAt: Timestamp | null = studentCreatedAtCache.get(docId) ?? null;
+  let exists = Boolean(existingCreatedAt);
+
+  if (!exists) {
+    try {
+      const snap = await getDoc(docRef);
+      exists = snap.exists();
+      if (exists) {
+        const rawCreatedAt = snap.data()?.createdAt;
+        existingCreatedAt = rawCreatedAt instanceof Timestamp ? rawCreatedAt : null;
+        if (existingCreatedAt) {
+          studentCreatedAtCache.set(docId, existingCreatedAt);
+        }
+      }
+    } catch (error) {
+      console.warn('Pre-write document check failed, defaulting to creation mode:', error);
+      exists = false;
     }
-  } catch (error) {
-    console.warn('Pre-write document check failed, defaulting to creation mode:', error);
-    exists = false;
   }
 
   if (exists) {
@@ -299,6 +326,11 @@ export async function upsertStudentInFirestore(
   }
 }
 
+/**
+ * Fast, quota-friendly chunked batch sync for one or many changed student records.
+ * Uses cached createdAt timestamps (populated by live subscription) and writeBatch (max 300/batch)
+ * instead of N sequential getDoc + setDoc round-trips.
+ */
 export async function syncAllStudentsToFirestore(
   records: AdmitCardRecord[],
   activeAssignments?: TeacherAssignment[],
@@ -307,8 +339,84 @@ export async function syncAllStudentsToFirestore(
   const currentUser = auth.currentUser;
   if (!currentUser || records.length === 0) return;
 
+  // For single record, direct upsert avoids extra overhead
+  if (records.length === 1) {
+    await upsertStudentInFirestore(records[0], activeAssignments, activeClerkAssignments);
+    return;
+  }
+
+  // Deduplicate by sanitized docId keeping the latest record entry
+  const deduped = new Map<string, AdmitCardRecord>();
   for (const rec of records) {
-    await upsertStudentInFirestore(rec, activeAssignments, activeClerkAssignments);
+    const docId = sanitizeDocId(`${currentUser.uid}_${rec.id}`);
+    deduped.set(docId, rec);
+  }
+
+  // If any docId is missing from createdAt cache, do ONE single collection query instead of N getDocs
+  let hasUncached = false;
+  for (const docId of deduped.keys()) {
+    if (!studentCreatedAtCache.has(docId)) {
+      hasUncached = true;
+      break;
+    }
+  }
+  if (hasUncached) {
+    try {
+      const q = query(collection(db, 'students'), where('ownerId', '==', currentUser.uid));
+      const snap = await getDocs(q);
+      snap.docs.forEach((d) => {
+        const rawCreatedAt = d.data()?.createdAt;
+        if (rawCreatedAt instanceof Timestamp) {
+          studentCreatedAtCache.set(d.id, rawCreatedAt);
+        }
+      });
+    } catch (err) {
+      console.warn('Batch createdAt prefetch skipped:', err);
+    }
+  }
+
+  const entries = Array.from(deduped.entries());
+  const CHUNK_SIZE = 300;
+  for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+    const slice = entries.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    const payloads: Array<{ docId: string; data: Record<string, unknown> }> = [];
+
+    for (const [docId, rec] of slice) {
+      const computedEmails = activeAssignments
+        ? computeAssignedTeacherEmailsForStudent(rec, activeAssignments)
+        : rec.assignedTeacherEmails;
+      const computedClerkEmails = activeClerkAssignments
+        ? computeAssignedClerkEmailsForStudent(rec, activeClerkAssignments)
+        : rec.assignedClerkEmails;
+      const basePayload = buildStudentFirestorePayload(
+        rec,
+        currentUser.uid,
+        computedEmails,
+        computedClerkEmails
+      );
+      const cachedCreatedAt = studentCreatedAtCache.get(docId);
+      const docData = {
+        ...basePayload,
+        createdAt: cachedCreatedAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      payloads.push({ docId, data: docData });
+      batch.set(doc(db, 'students', docId), docData);
+    }
+
+    try {
+      await batch.commit();
+    } catch {
+      // Fallback to individual writes so one legacy doc issue never blocks the rest
+      for (const item of payloads) {
+        try {
+          await setDoc(doc(db, 'students', item.docId), item.data);
+        } catch (docErr) {
+          console.error(`Failed syncing student doc ${item.docId}:`, docErr);
+        }
+      }
+    }
   }
 }
 
@@ -356,6 +464,9 @@ function mapFirestoreDocToAdmitCardRecord(
       : [],
     assignedClerkEmails: Array.isArray(data.assignedClerkEmails)
       ? data.assignedClerkEmails.map((e) => String(e).toLowerCase())
+      : [],
+    teacherEnteredSlots: Array.isArray(data.teacherEnteredSlots)
+      ? data.teacherEnteredSlots.map((s) => String(s).toLowerCase()).filter(Boolean)
       : [],
     serialNo: Number(data.serialNo) || 1,
     examType: data.examType === 'MATRIC (10th)' ? 'MATRIC (10th)' : 'INTERMEDIATE (+2)',
@@ -412,9 +523,13 @@ export function subscribeToUserStudents(
     q,
     (snapshot) => {
       const prefix = `${user.uid}_`;
-      const loaded: AdmitCardRecord[] = snapshot.docs.map((d) =>
-        mapFirestoreDocToAdmitCardRecord(d.id, d.data() as Record<string, unknown>, prefix)
-      );
+      const loaded: AdmitCardRecord[] = snapshot.docs.map((d) => {
+        const rawData = d.data() as Record<string, unknown>;
+        if (rawData.createdAt instanceof Timestamp) {
+          studentCreatedAtCache.set(d.id, rawData.createdAt);
+        }
+        return mapFirestoreDocToAdmitCardRecord(d.id, rawData, prefix);
+      });
       loaded.sort((a, b) => a.serialNo - b.serialNo);
       onData(loaded.map((r, i) => ({ ...r, serialNo: i + 1 })));
     },
@@ -769,10 +884,13 @@ export function subscribeToTeacherAssignedStudents(
 }
 
 /**
- * Teacher (Tier-2): Updates ONLY the student's marks (`interSentUp`, `matricSentUp`, `updatedAt`)
+ * Teacher (Tier-2): Updates ONLY the student's marks (`interSentUp`, `matricSentUp`, `teacherEnteredSlots`, `updatedAt`)
  * strictly complying with Firestore Security Rules Tier-2 allowlist.
  */
-export async function updateStudentMarksAsTeacher(record: AdmitCardRecord): Promise<void> {
+export async function updateStudentMarksAsTeacher(
+  record: AdmitCardRecord,
+  teacherEnteredSlots?: string[]
+): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
     throw new Error('Please sign in with Google to save marks.');
@@ -782,12 +900,21 @@ export async function updateStudentMarksAsTeacher(record: AdmitCardRecord): Prom
     throw new Error('Student cloud document reference is missing.');
   }
 
+  const sanitizedSlots = Array.from(
+    new Set(
+      (teacherEnteredSlots ?? record.teacherEnteredSlots ?? [])
+        .map((s) => clampStr(s, 40).toLowerCase())
+        .filter((s) => s.length >= 1)
+    )
+  ).slice(0, 25);
+
   const path = `students/${docId}`;
   const docRef = doc(db, 'students', docId);
   try {
     await updateDoc(docRef, {
       interSentUp: sanitizeInterSentUpForFirestore(record),
       matricSentUp: sanitizeMatricSentUpForFirestore(record),
+      teacherEnteredSlots: sanitizedSlots,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1797,6 +1924,312 @@ export function subscribeToSchoolFeaturePoliciesByCodes(
   };
 }
 
+// ============================================================================
+// User Workspace Settings Cloud Sync (Letter Pad 10th/12th + School Code Locks)
+// ============================================================================
+
+export interface CloudWorkspaceSettings {
+  letterPad12th: SavedLetterProfile;
+  letterPad10th: SavedLetterProfile;
+  schoolCodeRules: Record<string, SchoolCodeRule>;
+  schoolCodePairs: SchoolCodePair[];
+}
+
+function sanitizeLetterProfileForFirestore(
+  raw: Partial<SavedLetterProfile> | undefined,
+  defaults: SavedLetterProfile
+): SavedLetterProfile {
+  const merged = { ...defaults, ...(raw || {}) };
+  const safeLogo =
+    typeof merged.headerLogoDataUrl === 'string' && merged.headerLogoDataUrl.length <= 58000
+      ? merged.headerLogoDataUrl
+      : '';
+  return {
+    designation: clampStr(merged.designation, 120, defaults.designation),
+    signatureDesignation: clampStr(merged.signatureDesignation, 120, defaults.signatureDesignation),
+    schoolNameHindi: clampStr(merged.schoolNameHindi, 240, defaults.schoolNameHindi),
+    blockDistrictHindi: clampStr(merged.blockDistrictHindi, 240, defaults.blockDistrictHindi),
+    recipientTitle: clampStr(merged.recipientTitle, 160, defaults.recipientTitle),
+    recipientDistrict: clampStr(merged.recipientDistrict, 120, defaults.recipientDistrict),
+    annualYear: clampStr(merged.annualYear, 16, defaults.annualYear),
+    sentUpYear: clampStr(merged.sentUpYear, 16, defaults.sentUpYear),
+    examStartDate: clampStr(merged.examStartDate, 32, defaults.examStartDate),
+    examEndDate: clampStr(merged.examEndDate, 32, defaults.examEndDate),
+    topMarginMm: Math.max(0, Math.min(95, Number(merged.topMarginMm) || defaults.topMarginMm)),
+    sideMarginMm: Math.max(6, Math.min(30, Number(merged.sideMarginMm) || defaults.sideMarginMm)),
+    paperMode: merged.paperMode === 'PREPRINTED_PAD' ? 'PREPRINTED_PAD' : 'PLAIN_A4',
+    envelopeCopiesPerPage: merged.envelopeCopiesPerPage === 2 ? 2 : 1,
+    envelopeBoxStyle: merged.envelopeBoxStyle === 'WHITE' ? 'WHITE' : 'CREAM',
+    envelopeShowCutBorder: Boolean(merged.envelopeShowCutBorder),
+    envelopeShowSchoolFooter: Boolean(merged.envelopeShowSchoolFooter),
+    headerDeptLine: clampStr(merged.headerDeptLine, 160, defaults.headerDeptLine),
+    headerOfficeLine: clampStr(merged.headerOfficeLine, 160, defaults.headerOfficeLine),
+    headerSchoolCode: clampStr(merged.headerSchoolCode, 32, ''),
+    headerUdiseCode: clampStr(merged.headerUdiseCode, 32, ''),
+    headerEstYear: clampStr(merged.headerEstYear, 16, ''),
+    headerPhone: clampStr(merged.headerPhone, 32, ''),
+    headerEmail: clampStr(merged.headerEmail, 120, ''),
+    headerTheme: merged.headerTheme === 'CLASSIC_BW' ? 'CLASSIC_BW' : 'OFFICIAL_COLOR',
+    headerShowEmblem: Boolean(merged.headerShowEmblem),
+    headerLogoDataUrl: safeLogo,
+  };
+}
+
+export function subscribeToUserWorkspaceSettings(
+  user: User,
+  onData: (settings: CloudWorkspaceSettings | null) => void
+): () => void {
+  const docId = sanitizeDocId(user.uid);
+  const docRef = doc(db, 'userWorkspaceSettings', docId);
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      const rawRules = Array.isArray(data.schoolCodeRules) ? data.schoolCodeRules : [];
+      const rulesMap: Record<string, SchoolCodeRule> = {};
+      rawRules.forEach((item) => {
+        if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const code = clampStr(rec.code, 32).toUpperCase();
+          const lock =
+            rec.lock === '10TH_ONLY' || rec.lock === '12TH_ONLY' || rec.lock === 'BOTH'
+              ? rec.lock
+              : 'BOTH';
+          if (code) {
+            rulesMap[code] = {
+              code,
+              lock,
+              updatedAt: clampStr(rec.updatedAt, 48) || new Date().toISOString(),
+            };
+          }
+        }
+      });
+
+      const rawPairs = Array.isArray(data.schoolCodePairs) ? data.schoolCodePairs : [];
+      const pairsList: SchoolCodePair[] = rawPairs
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .map((p, idx) => ({
+          id: clampStr(p.id, 64) || `pair_${idx + 1}`,
+          schoolName: clampStr(p.schoolName, 200),
+          matricCode: clampStr(p.matricCode, 32),
+          interCode: clampStr(p.interCode, 32),
+        }))
+        .filter((p) => Boolean(p.matricCode || p.interCode));
+
+      onData({
+        letterPad12th: sanitizeLetterProfileForFirestore(
+          data.letterPad12th as Partial<SavedLetterProfile> | undefined,
+          DEFAULT_PROFILE_12TH
+        ),
+        letterPad10th: sanitizeLetterProfileForFirestore(
+          data.letterPad10th as Partial<SavedLetterProfile> | undefined,
+          DEFAULT_PROFILE_10TH
+        ),
+        schoolCodeRules: rulesMap,
+        schoolCodePairs: pairsList,
+      });
+    },
+    (error) => {
+      console.warn('Workspace settings watch skipped:', error);
+    }
+  );
+}
+
+export async function saveUserWorkspaceSettings(
+  settings: CloudWorkspaceSettings
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return;
+
+  const docId = sanitizeDocId(currentUser.uid);
+  const path = `userWorkspaceSettings/${docId}`;
+  const docRef = doc(db, 'userWorkspaceSettings', docId);
+
+  const rulesList = Object.values(settings.schoolCodeRules || {})
+    .slice(0, 100)
+    .map((r) => ({
+      code: clampStr(r.code, 32).toUpperCase(),
+      lock:
+        r.lock === '10TH_ONLY' || r.lock === '12TH_ONLY' || r.lock === 'BOTH' ? r.lock : 'BOTH',
+      updatedAt: clampStr(r.updatedAt, 48) || new Date().toISOString(),
+    }));
+
+  const pairsList = (settings.schoolCodePairs || []).slice(0, 100).map((p, idx) => ({
+    id: clampStr(p.id, 64) || `pair_${idx + 1}`,
+    schoolName: clampStr(p.schoolName, 200),
+    matricCode: clampStr(p.matricCode, 32),
+    interCode: clampStr(p.interCode, 32),
+  }));
+
+  const mutableFields = {
+    letterPad12th: sanitizeLetterProfileForFirestore(settings.letterPad12th, DEFAULT_PROFILE_12TH),
+    letterPad10th: sanitizeLetterProfileForFirestore(settings.letterPad10th, DEFAULT_PROFILE_10TH),
+    schoolCodeRules: rulesList,
+    schoolCodePairs: pairsList,
+    updatedAt: serverTimestamp(),
+  };
+
+  let exists = false;
+  try {
+    const snap = await getDoc(docRef);
+    exists = snap.exists();
+  } catch {
+    exists = false;
+  }
+
+  try {
+    if (exists) {
+      await updateDoc(docRef, mutableFields);
+    } else {
+      await setDoc(docRef, {
+        uid: clampStr(currentUser.uid, 128),
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    console.warn(`Workspace settings cloud sync failed at ${path}:`, error);
+  }
+}
+
+// ============================================================================
+// Append-Only Cloud Activity / Audit Logs (Super Admin + Per-Actor Audit Trail)
+// ============================================================================
+
+export type ActivityActorRole = 'ADMIN' | 'TEACHER' | 'CLERK' | 'SUPER_ADMIN';
+
+export type ActivityActionType =
+  | 'LOGIN'
+  | 'PDF_UPLOAD'
+  | 'STUDENT_ADD'
+  | 'STUDENT_EDIT'
+  | 'STUDENT_DELETE'
+  | 'BULK_DELETE'
+  | 'MARKS_EDIT'
+  | 'TEACHER_MARKS_SAVE'
+  | 'RANDOM_MARKS_RUN'
+  | 'EXCEL_DOWNLOAD'
+  | 'PDF_DOWNLOAD'
+  | 'ZIP_DOWNLOAD'
+  | 'STAFF_ASSIGN'
+  | 'SETTINGS_SAVE'
+  | 'FEATURE_POLICY_UPDATE';
+
+export interface ActivityLogRecord {
+  id: string;
+  actorUid: string;
+  actorEmail: string;
+  actorName: string;
+  actorRole: ActivityActorRole;
+  action: ActivityActionType;
+  schoolCode: string;
+  examType: string;
+  details: string;
+  count: number;
+  createdAt?: string;
+  createdAtMs: number;
+}
+
+export async function logAppActivity(input: {
+  actorRole: ActivityActorRole;
+  action: ActivityActionType;
+  schoolCode?: string;
+  examType?: string;
+  details: string;
+  count?: number;
+}): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.email) return;
+
+  const cleanEmail = clampStr(currentUser.email, 160).toLowerCase();
+  const displayName = clampStr(
+    currentUser.displayName || cleanEmail.split('@')[0] || 'User',
+    120
+  );
+  const randSuffix = Math.random().toString(36).slice(2, 8);
+  const docId = sanitizeDocId(`act_${Date.now()}_${currentUser.uid.slice(0, 8)}_${randSuffix}`);
+
+  try {
+    await setDoc(doc(db, 'activityLogs', docId), {
+      actorUid: clampStr(currentUser.uid, 128),
+      actorEmail: cleanEmail,
+      actorName: displayName,
+      actorRole: input.actorRole,
+      action: input.action,
+      schoolCode: clampStr(input.schoolCode || '', 32).toUpperCase(),
+      examType: clampStr(input.examType || '', 32),
+      details: clampStr(input.details || input.action, 300),
+      count: Math.max(0, Math.min(100000, Math.round(Number(input.count) || 0))),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    // Non-blocking audit log: never disrupt primary user workflow
+    console.warn('Activity log write skipped:', error);
+  }
+}
+
+export function subscribeToAllActivityLogs(
+  onData: (logs: ActivityLogRecord[]) => void,
+  onError?: (message: string) => void,
+  maxItems = 250
+): () => void {
+  const q = query(
+    collection(db, 'activityLogs'),
+    orderBy('createdAt', 'desc'),
+    limit(maxItems)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: ActivityLogRecord[] = snapshot.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const rawTs = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
+        return {
+          id: d.id,
+          actorUid: String(data.actorUid || ''),
+          actorEmail: String(data.actorEmail || '').toLowerCase(),
+          actorName: String(data.actorName || ''),
+          actorRole: (data.actorRole || 'ADMIN') as ActivityActorRole,
+          action: (data.action || 'LOGIN') as ActivityActionType,
+          schoolCode: String(data.schoolCode || ''),
+          examType: String(data.examType || ''),
+          details: String(data.details || ''),
+          count: Number(data.count) || 0,
+          createdAt: formatFirestoreTimestamp(data.createdAt),
+          createdAtMs: rawTs,
+        };
+      });
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onData(list);
+    },
+    (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (onError) onError(msg);
+      if (auth.currentUser) {
+        handleFirestoreError(error, OperationType.LIST, 'activityLogs');
+      }
+    }
+  );
+}
+
+export async function deleteActivityLogEntry(logId: string): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !isSuperAdminUserEmail(currentUser.email)) {
+    throw new Error('Unauthorized: Only Super Admin can delete activity logs.');
+  }
+  const cleanId = sanitizeDocId(logId);
+  const path = `activityLogs/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'activityLogs', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function signInWithGooglePopup(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
@@ -1808,6 +2241,7 @@ export async function signOutFromFirebase(): Promise<void> {
 
 export { onAuthStateChanged };
 export type { User };
+
 
 
 

@@ -36,6 +36,9 @@ interface IntermediateLetterPadViewProps {
   initialClassMode?: LetterClassMode;
   initialDocMode?: LetterDocMode;
   allowedClasses?: LetterClassMode[];
+  cloudProfile12th?: SavedLetterProfile | null;
+  cloudProfile10th?: SavedLetterProfile | null;
+  onCloudProfileChange?: (mode: LetterClassMode, profile: SavedLetterProfile) => void;
 }
 
 export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps> = ({
@@ -43,6 +46,9 @@ export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps>
   initialClassMode = 'INTERMEDIATE',
   initialDocMode = 'LETTER_PAD',
   allowedClasses = ['INTERMEDIATE', 'MATRIC'],
+  cloudProfile12th = null,
+  cloudProfile10th = null,
+  onCloudProfileChange,
 }) => {
   const safeInitialMode: LetterClassMode = allowedClasses.includes(initialClassMode)
     ? initialClassMode
@@ -106,11 +112,30 @@ export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps>
   );
 
   const [profile12th, setProfile12th] = useState<SavedLetterProfile>(() =>
-    loadSavedProfile('INTERMEDIATE')
+    cloudProfile12th || loadSavedProfile('INTERMEDIATE')
   );
   const [profile10th, setProfile10th] = useState<SavedLetterProfile>(() =>
-    loadSavedProfile('MATRIC')
+    cloudProfile10th || loadSavedProfile('MATRIC')
   );
+
+  const lastAppliedCloud12thRef = React.useRef<string>('');
+  const lastAppliedCloud10thRef = React.useRef<string>('');
+
+  useEffect(() => {
+    if (!cloudProfile12th) return;
+    const serialized = JSON.stringify(cloudProfile12th);
+    if (serialized === lastAppliedCloud12thRef.current) return;
+    lastAppliedCloud12thRef.current = serialized;
+    setProfile12th(cloudProfile12th);
+  }, [cloudProfile12th]);
+
+  useEffect(() => {
+    if (!cloudProfile10th) return;
+    const serialized = JSON.stringify(cloudProfile10th);
+    if (serialized === lastAppliedCloud10thRef.current) return;
+    lastAppliedCloud10thRef.current = serialized;
+    setProfile10th(cloudProfile10th);
+  }, [cloudProfile10th]);
 
   const profile = classMode === 'INTERMEDIATE' ? profile12th : profile10th;
 
@@ -179,9 +204,17 @@ export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps>
     value: SavedLetterProfile[K]
   ) => {
     if (classMode === 'INTERMEDIATE') {
-      setProfile12th((prev) => ({ ...prev, [key]: value }));
+      setProfile12th((prev) => {
+        const next = { ...prev, [key]: value };
+        onCloudProfileChange?.('INTERMEDIATE', next);
+        return next;
+      });
     } else {
-      setProfile10th((prev) => ({ ...prev, [key]: value }));
+      setProfile10th((prev) => {
+        const next = { ...prev, [key]: value };
+        onCloudProfileChange?.('MATRIC', next);
+        return next;
+      });
     }
   };
 

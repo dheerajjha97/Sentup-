@@ -473,11 +473,26 @@ export const SubjectMarksAndFormatView: React.FC<SubjectMarksAndFormatViewProps>
         resultStatus: eff.resultStatus,
         [field]: value,
       };
-      return {
+      const nextRecord: AdmitCardRecord = {
         ...r,
         examType: 'INTERMEDIATE (+2)' as const,
         interSentUp: nextInter,
       };
+      if (field === 'additionalSubject') {
+        const cleaned = value.trim();
+        nextRecord.additionalSubject = /^[-—–]+$/.test(cleaned) ? '' : cleaned;
+      } else if (field === 'lang1Subject') {
+        nextRecord.langSubject1 = value.trim();
+      } else if (field === 'lang2Subject') {
+        nextRecord.langSubject2 = value.trim();
+      } else if (field === 'elective1Subject') {
+        nextRecord.compulsorySubject1 = value.trim();
+      } else if (field === 'elective2Subject') {
+        nextRecord.compulsorySubject2 = value.trim();
+      } else if (field === 'elective3Subject') {
+        nextRecord.compulsorySubject3 = value.trim();
+      }
+      return nextRecord;
     });
     onUpdateRecords(updated);
   };

@@ -60,6 +60,13 @@ function saveOrCaptureWorkbook(wb: XLSX.WorkBook, filename: string): void {
     return;
   }
   XLSXStyle.writeFile(wb, safeFilename);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('bseb-report-download', {
+        detail: { kind: 'EXCEL', filename: safeFilename },
+      })
+    );
+  }
 }
 
 const FACULTY_SORT_ORDER: Record<string, number> = {
@@ -3697,7 +3704,7 @@ export function exportVisuallyImpairedAbsent10thPdf(
  */
 export function exportToPdfReport(
   records: AdmitCardRecord[],
-  includePhotos = true,
+  includePhotos = false,
   filenamePrefix = 'BSEB_AdmitCard_Register',
   mode?: ExportFormatMode
 ): void {
@@ -3733,17 +3740,19 @@ export function exportToPdfReport(
     return;
   }
 
-  // If no photos exist (manual entry), automatically use the official Sent-Up format!
-  const hasAnyPhotos = records.some((r) => Boolean(r.photoDataUrl));
-  if (!hasAnyPhotos) {
-    const isMostlyMatric =
-      records.filter((r) => r.examType === 'MATRIC (10th)').length > records.length / 2;
-    if (isMostlyMatric) {
-      exportSentUp10thPdf(records, '10th_Sent-Up_Exam.-2026_BSEB');
-      return;
-    } else {
-      exportSentUp12thPdf(records, '12th_Sent-Up_Exam.-2026_Annual-2027');
-      return;
+  // Only redirect to Sent-Up format if caller explicitly requested photo layout and no photos exist
+  if (includePhotos) {
+    const hasAnyPhotos = records.some((r) => Boolean(r.photoDataUrl));
+    if (!hasAnyPhotos) {
+      const isMostlyMatric =
+        records.filter((r) => r.examType === 'MATRIC (10th)').length > records.length / 2;
+      if (isMostlyMatric) {
+        exportSentUp10thPdf(records, '10th_Sent-Up_Exam.-2026_BSEB');
+        return;
+      } else {
+        exportSentUp12thPdf(records, '12th_Sent-Up_Exam.-2026_Annual-2027');
+        return;
+      }
     }
   }
 
@@ -3948,7 +3957,7 @@ export interface AttendanceSheetConfig {
   schoolCode: string;
   schoolName: string;
   roomNo?: string;
-  includePhoto: boolean;
+  includePhoto?: boolean;
   studentsPerPage?: number; // 0 = continuous
 }
 

@@ -119,6 +119,7 @@ export interface AdmitCardRecord {
   firestoreDocId?: string;
   assignedTeacherEmails?: string[];
   assignedClerkEmails?: string[];
+  teacherEnteredSlots?: string[];
 }
 
 export interface TeacherAssignment {

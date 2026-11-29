@@ -858,7 +858,7 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
         annualYear,
         sentUpYear,
       });
-      exportToPdfReport(classRecords, true, `04_12th_Master_Summary_${safeCode}`);
+      exportToPdfReport(classRecords, false, `04_12th_Master_Summary_${safeCode}`);
     } else {
       exportSentUp10thPdf(classRecords, `01_10th_SentUp_Praptank_Panji_${safeCode}`, {
         annualYear,
@@ -878,7 +878,7 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
         `04_10th_VisuallyImpaired_Absent_${safeCode}`,
         { annualYear, sentUpYear }
       );
-      exportToPdfReport(classRecords, true, `05_10th_Master_Summary_${safeCode}`);
+      exportToPdfReport(classRecords, false, `05_10th_Master_Summary_${safeCode}`);
     }
   });
 
@@ -898,7 +898,7 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
     subjectLabel: 'All Registered Students',
     schoolCode: effectiveSchoolCode,
     schoolName: detectedName,
-    includePhoto: true,
+    includePhoto: false,
     studentsPerPage: 25,
   };
 
@@ -978,12 +978,27 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
     compressionOptions: { level: 6 },
   });
 
+  const zipFilename = `${rootFolderName}_${dateStamp}.zip`;
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `${rootFolderName}_${dateStamp}.zip`;
+  anchor.download = zipFilename;
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('bseb-report-download', {
+        detail: {
+          kind: 'ZIP',
+          filename: zipFilename,
+          schoolCode: effectiveSchoolCode,
+          examType: isInter ? 'INTERMEDIATE (+2)' : 'MATRIC (10th)',
+          count: classRecords.length,
+        },
+      })
+    );
+  }
 }

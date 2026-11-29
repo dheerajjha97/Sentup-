@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Settings,
@@ -14,9 +14,16 @@ import {
   HelpCircle,
   GraduationCap,
   School,
+  ShieldCheck,
 } from 'lucide-react';
-import { AdmitCardRecord, InterSentUpMarks, MatricSentUpMarks } from '../types/admitCard';
+import {
+  AdmitCardRecord,
+  InterSentUpMarks,
+  MatricSentUpMarks,
+  TeacherAssignment,
+} from '../types/admitCard';
 import { getEffectiveInterSentUp, getEffectiveMatricSentUp } from '../utils/marksAndFormat';
+import { canonicalSubjectKey, normalizeSchoolCode } from '../utils/teacherSubjectMatcher';
 
 export interface SubjectConfig {
   subjectName: string;
@@ -34,6 +41,13 @@ interface SettingsModalProps {
   onUpdateRecords: (updated: AdmitCardRecord[]) => void;
   onSwitchTab?: (tab: 'register' | 'marks' | 'analytics') => void;
   allowRandomMarksGenerator?: boolean;
+  teacherAssignments?: TeacherAssignment[];
+  onRandomMarksApplied?: (summary: {
+    updatedCount: number;
+    skippedTeacherSlots: number;
+    skippedManualSlots: number;
+    preset: string;
+  }) => void;
 }
 
 // Default BSEB Practical subjects for 12th Intermediate
@@ -51,6 +65,30 @@ const BSEB_12TH_PRACTICAL_PATTERNS = [
   /324|psychology/i,
 ];
 
+// Default BSEB Practical subjects for 10th Matric Optional / Additional
+const BSEB_10TH_OPTIONAL_PRACTICAL_PATTERNS = [
+  /home\s*sc|h\.?\s*sc/i,
+  /music|sangeet/i,
+  /dance|nritya/i,
+  /fine\s*art|lalit/i,
+];
+
+function isValidSubjectName(raw?: string | null): boolean {
+  const s = (raw || '').trim();
+  if (!s) return false;
+  return !/^[-—–_]+$|^n\/?a$|^nil$|^none$/i.test(s);
+}
+
+function isFilledMarkValue(raw?: string | null): boolean {
+  const s = (raw || '').trim();
+  if (!s) return false;
+  return !/^[-—–_]+$|^n\/?a$/i.test(s);
+}
+
+function normSubjLookupKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
 // Helper to generate a random integer in range [min, max]
 function randInt(min: number, max: number): number {
   return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -64,6 +102,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateRecords,
   onSwitchTab,
   allowRandomMarksGenerator = true,
+  teacherAssignments = [],
+  onRandomMarksApplied,
 }) => {
   const [activeTab, setActiveTab] = useState<'TAGGING' | 'RANDOM_POSTING'>('TAGGING');
   const effectiveTab = allowRandomMarksGenerator ? activeTab : 'TAGGING';
@@ -79,66 +119,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [records, activeModule]
   );
 
-  // Extract all unique subject names present in the current batch
+  // Extract all unique subject names present in the current batch (including Marks-table edits)
   const uniqueSubjectsInBatch = useMemo(() => {
     const set = new Set<string>();
     moduleRecords.forEach((r) => {
-      if (r.langSubject1) set.add(r.langSubject1);
-      if (r.langSubject2) set.add(r.langSubject2);
-      if (r.compulsorySubject1) set.add(r.compulsorySubject1);
-      if (r.compulsorySubject2) set.add(r.compulsorySubject2);
-      if (r.compulsorySubject3) set.add(r.compulsorySubject3);
-      if (r.compulsorySubject4) set.add(r.compulsorySubject4);
-      if (r.additionalSubject) set.add(r.additionalSubject);
+      const addIfValid = (val?: string | null) => {
+        if (isValidSubjectName(val)) set.add(val!.trim());
+      };
+      addIfValid(r.langSubject1);
+      addIfValid(r.langSubject2);
+      addIfValid(r.compulsorySubject1);
+      addIfValid(r.compulsorySubject2);
+      addIfValid(r.compulsorySubject3);
+      addIfValid(r.compulsorySubject4);
+      addIfValid(r.additionalSubject);
+      if (r.interSentUp) {
+        addIfValid(r.interSentUp.lang1Subject);
+        addIfValid(r.interSentUp.lang2Subject);
+        addIfValid(r.interSentUp.elective1Subject);
+        addIfValid(r.interSentUp.elective2Subject);
+        addIfValid(r.interSentUp.elective3Subject);
+        addIfValid(r.interSentUp.additionalSubject);
+        addIfValid(r.interSentUp.vocationalSubject);
+      }
     });
-    return Array.from(set).filter(Boolean);
+    return Array.from(set);
   }, [moduleRecords]);
 
-  // State for Subject Practical Tagging Config
+  const buildDefaultSubjectConfig = (subj: string, isMatric: boolean): SubjectConfig => {
+    if (isMatric) {
+      if (/science/i.test(subj) && !/social/i.test(subj)) {
+        return { subjectName: subj, hasPractical: true, maxTheory: 80, maxPractical: 20, isMatric: true };
+      }
+      if (/social/i.test(subj)) {
+        return { subjectName: subj, hasPractical: true, maxTheory: 80, maxPractical: 20, isMatric: true };
+      }
+      if (BSEB_10TH_OPTIONAL_PRACTICAL_PATTERNS.some((pat) => pat.test(subj))) {
+        return { subjectName: subj, hasPractical: true, maxTheory: 70, maxPractical: 30, isMatric: true };
+      }
+      return { subjectName: subj, hasPractical: false, maxTheory: 100, maxPractical: 0, isMatric: true };
+    }
+    const isPrac = BSEB_12TH_PRACTICAL_PATTERNS.some((pat) => pat.test(subj));
+    return {
+      subjectName: subj,
+      hasPractical: isPrac,
+      maxTheory: isPrac ? 70 : 100,
+      maxPractical: isPrac ? 30 : 0,
+      isMatric: false,
+    };
+  };
+
+  // State for Subject Practical Tagging Config (auto-syncs when new subjects appear or module switches)
   const [subjectConfigs, setSubjectConfigs] = useState<Record<string, SubjectConfig>>(() => {
     const initial: Record<string, SubjectConfig> = {};
     const isMatric = activeModule === 'MATRIC';
-
     uniqueSubjectsInBatch.forEach((subj) => {
-      if (isMatric) {
-        if (/science/i.test(subj) && !/social/i.test(subj)) {
-          initial[subj] = {
-            subjectName: subj,
-            hasPractical: true,
-            maxTheory: 80,
-            maxPractical: 20,
-            isMatric: true,
-          };
-        } else if (/social/i.test(subj)) {
-          initial[subj] = {
-            subjectName: subj,
-            hasPractical: true,
-            maxTheory: 80,
-            maxPractical: 20, // 10 Literacy + 10 Project Work
-            isMatric: true,
-          };
-        } else {
-          initial[subj] = {
-            subjectName: subj,
-            hasPractical: false,
-            maxTheory: 100,
-            maxPractical: 0,
-            isMatric: true,
-          };
-        }
-      } else {
-        const isPrac = BSEB_12TH_PRACTICAL_PATTERNS.some((pat) => pat.test(subj));
-        initial[subj] = {
-          subjectName: subj,
-          hasPractical: isPrac,
-          maxTheory: isPrac ? 70 : 100,
-          maxPractical: isPrac ? 30 : 0,
-          isMatric: false,
-        };
-      }
+      initial[subj] = buildDefaultSubjectConfig(subj, isMatric);
     });
     return initial;
   });
+
+  useEffect(() => {
+    const isMatric = activeModule === 'MATRIC';
+    setSubjectConfigs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      uniqueSubjectsInBatch.forEach((subj) => {
+        if (!next[subj] || next[subj].isMatric !== isMatric) {
+          next[subj] = buildDefaultSubjectConfig(subj, isMatric);
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [uniqueSubjectsInBatch, activeModule]);
 
   // Random Posting Config State
   const [postingPreset, setPostingPreset] = useState<
@@ -146,7 +200,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   >('MIXED_BSEB');
   const [includeAbsentees, setIncludeAbsentees] = useState<boolean>(false);
   const [overwriteExisting, setOverwriteExisting] = useState<boolean>(true);
+  const [skipTeacherEnteredSubjects, setSkipTeacherEnteredSubjects] = useState<boolean>(true);
+  const [manualSkippedSubjectKeys, setManualSkippedSubjectKeys] = useState<string[]>([]);
   const [noticeMessage, setNoticeMessage] = useState<string>('');
+
+  // Index active teacher assignments by (schoolCode|examType) -> Set of canonical subject keys
+  // so marks entered by teachers (even retroactively before teacherEnteredSlots existed) are automatically detected.
+  const activeTeacherSubjectIndex = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    teacherAssignments.forEach((a) => {
+      if (!a.active) return;
+      const code = normalizeSchoolCode(a.schoolCode);
+      if (!code) return;
+      a.assignedClasses.forEach((cls) => {
+        const key = `${code}|${cls}`;
+        let set = map.get(key);
+        if (!set) {
+          set = new Set<string>();
+          map.set(key, set);
+        }
+        a.assignedSubjects.forEach((subj) => {
+          const canon = canonicalSubjectKey(subj);
+          if (canon) set!.add(canon);
+        });
+      });
+    });
+    return map;
+  }, [teacherAssignments]);
+
+  // Live summary of teacher-entered marks in the active module
+  const teacherProtectedStats = useMemo(() => {
+    let explicitSlotEntries = 0;
+    let studentsWithTeacherMarks = 0;
+    const assignedSubjectLabels = new Set<string>();
+    const targetExamType = activeModule === 'MATRIC' ? 'MATRIC (10th)' : 'INTERMEDIATE (+2)';
+
+    teacherAssignments.forEach((a) => {
+      if (!a.active || !a.assignedClasses.includes(targetExamType)) return;
+      a.assignedSubjects.forEach((s) => {
+        if (s.trim()) assignedSubjectLabels.add(s.trim());
+      });
+    });
+
+    moduleRecords.forEach((rec) => {
+      const explicitCount = (rec.teacherEnteredSlots || []).length;
+      if (explicitCount > 0) {
+        explicitSlotEntries += explicitCount;
+        studentsWithTeacherMarks += 1;
+      }
+    });
+
+    return {
+      explicitSlotEntries,
+      studentsWithTeacherMarks,
+      assignedSubjectLabels: Array.from(assignedSubjectLabels).sort(),
+    };
+  }, [moduleRecords, teacherAssignments, activeModule]);
+
+  const toggleManualSkipSubject = (subjName: string) => {
+    const canon = canonicalSubjectKey(subjName) || normSubjLookupKey(subjName);
+    if (!canon) return;
+    setManualSkippedSubjectKeys((prev) =>
+      prev.includes(canon) ? prev.filter((k) => k !== canon) : [...prev, canon]
+    );
+  };
 
   if (!isOpen) return null;
 
@@ -171,7 +288,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
-  // 1-Click Mass Fill Marks Engine
+  // 1-Click Mass Fill Marks Engine (with Teacher-Entered Subject & Manual Subject Skip Protection)
   const handleGenerateRandomMarks = () => {
     if (!allowRandomMarksGenerator) {
       setNoticeMessage('Random Marks Generator is disabled by Super Admin.');
@@ -182,7 +299,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
+    const findSubjectConfig = (subjName: string): SubjectConfig | undefined => {
+      if (subjectConfigs[subjName]) return subjectConfigs[subjName];
+      const norm = normSubjLookupKey(subjName);
+      if (!norm) return undefined;
+      for (const [k, v] of Object.entries(subjectConfigs)) {
+        if (normSubjLookupKey(k) === norm) return v;
+      }
+      return undefined;
+    };
+
+    const manualSkipSet = new Set(manualSkippedSubjectKeys);
+
+    const isSlotProtectedByTeacher = (
+      rec: AdmitCardRecord,
+      slotId: string,
+      subjectName: string,
+      hasFilledMark: boolean
+    ): boolean => {
+      if (!skipTeacherEnteredSubjects) return false;
+      if (rec.teacherEnteredSlots && rec.teacherEnteredSlots.includes(slotId)) {
+        return true;
+      }
+      if (!hasFilledMark) return false;
+      const code = normalizeSchoolCode(rec.schoolCode, rec.rollCode);
+      const assignedSet = activeTeacherSubjectIndex.get(`${code}|${rec.examType}`);
+      if (!assignedSet || assignedSet.size === 0) return false;
+      const canon = canonicalSubjectKey(subjectName);
+      return Boolean(canon && assignedSet.has(canon));
+    };
+
+    const isSubjectManuallySkipped = (subjectName: string): boolean => {
+      if (manualSkipSet.size === 0) return false;
+      const canon = canonicalSubjectKey(subjectName) || normSubjLookupKey(subjectName);
+      return Boolean(canon && manualSkipSet.has(canon));
+    };
+
     let updatedCount = 0;
+    let skippedTeacherSlots = 0;
+    let skippedManualSlots = 0;
     const isMatric = activeModule === 'MATRIC';
 
     const updatedRecords = records.map((rec) => {
@@ -198,9 +353,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       if (isMatric) {
         const curMatric = getEffectiveMatricSentUp(rec);
-        if (!overwriteExisting && curMatric.hasAnyMarks) {
-          return rec;
-        }
 
         const milSubj = rec.langSubject1 || 'MIL - HINDI';
         const silSubj = rec.langSubject2 || 'SIL - SANSKRIT';
@@ -209,13 +361,88 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const sciSubj = rec.compulsorySubject3 || 'SCIENCE';
         const engSubj = rec.compulsorySubject4 || 'ENGLISH';
 
-        const hasOpt = Boolean(
-          rec.additionalSubject &&
-          rec.additionalSubject.trim() !== '' &&
-          rec.additionalSubject.trim() !== '---'
-        );
+        const effectiveOptSubj = isValidSubjectName(rec.additionalSubject)
+          ? rec.additionalSubject.trim()
+          : '';
+        const hasOpt = Boolean(effectiveOptSubj);
 
-        if (isRandomAbsent) {
+        const slotProtection = {
+          mil: {
+            teacher: isSlotProtectedByTeacher(rec, 'mil', milSubj, isFilledMarkValue(curMatric.milTheory)),
+            manual: isSubjectManuallySkipped(milSubj),
+          },
+          sil: {
+            teacher: isSlotProtectedByTeacher(rec, 'sil', silSubj, isFilledMarkValue(curMatric.silTheory)),
+            manual: isSubjectManuallySkipped(silSubj),
+          },
+          mat: {
+            teacher: isSlotProtectedByTeacher(rec, 'mat', matSubj, isFilledMarkValue(curMatric.matTheory)),
+            manual: isSubjectManuallySkipped(matSubj),
+          },
+          sci: {
+            teacher: isSlotProtectedByTeacher(
+              rec,
+              'sci',
+              sciSubj,
+              isFilledMarkValue(curMatric.sciTheory) || isFilledMarkValue(curMatric.sciPractical)
+            ),
+            manual: isSubjectManuallySkipped(sciSubj),
+          },
+          ssc: {
+            teacher: isSlotProtectedByTeacher(
+              rec,
+              'ssc',
+              sscSubj,
+              isFilledMarkValue(curMatric.sscTheory) ||
+                isFilledMarkValue(curMatric.sscLitAct) ||
+                isFilledMarkValue(curMatric.sscPrWork)
+            ),
+            manual: isSubjectManuallySkipped(sscSubj),
+          },
+          eng: {
+            teacher: isSlotProtectedByTeacher(rec, 'eng', engSubj, isFilledMarkValue(curMatric.engTheory)),
+            manual: isSubjectManuallySkipped(engSubj),
+          },
+          opt: {
+            teacher:
+              hasOpt &&
+              isSlotProtectedByTeacher(
+                rec,
+                'opt',
+                effectiveOptSubj,
+                isFilledMarkValue(curMatric.optTheory) || isFilledMarkValue(curMatric.optPractical)
+              ),
+            manual: hasOpt && isSubjectManuallySkipped(effectiveOptSubj),
+          },
+        };
+
+        const anyProtectedSlot = Object.values(slotProtection).some((p) => p.teacher || p.manual);
+
+        // If Overwrite is OFF, check if ANY non-protected required field is still missing
+        const matricMissingAny =
+          (!slotProtection.mil.teacher && !slotProtection.mil.manual && !isFilledMarkValue(curMatric.milTheory)) ||
+          (!slotProtection.sil.teacher && !slotProtection.sil.manual && !isFilledMarkValue(curMatric.silTheory)) ||
+          (!slotProtection.mat.teacher && !slotProtection.mat.manual && !isFilledMarkValue(curMatric.matTheory)) ||
+          (!slotProtection.sci.teacher &&
+            !slotProtection.sci.manual &&
+            (!isFilledMarkValue(curMatric.sciTheory) || !isFilledMarkValue(curMatric.sciPractical))) ||
+          (!slotProtection.ssc.teacher &&
+            !slotProtection.ssc.manual &&
+            (!isFilledMarkValue(curMatric.sscTheory) ||
+              !isFilledMarkValue(curMatric.sscLitAct) ||
+              !isFilledMarkValue(curMatric.sscPrWork))) ||
+          (!slotProtection.eng.teacher && !slotProtection.eng.manual && !isFilledMarkValue(curMatric.engTheory)) ||
+          (hasOpt &&
+            !slotProtection.opt.teacher &&
+            !slotProtection.opt.manual &&
+            !isFilledMarkValue(curMatric.optTheory));
+
+        if (!overwriteExisting && !matricMissingAny) {
+          return rec;
+        }
+
+        // Never mark a student AB if any of their subjects are protected (e.g. Teacher already entered marks)
+        if (isRandomAbsent && !anyProtectedSlot && (overwriteExisting || !curMatric.hasAnyMarks)) {
           updatedCount++;
           const subjMarksDict: Record<string, string> = {
             ...(rec.subjectMarks || {}),
@@ -227,7 +454,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             [engSubj]: 'AB',
           };
           if (hasOpt) {
-            subjMarksDict[rec.additionalSubject!.trim()] = 'AB';
+            subjMarksDict[effectiveOptSubj] = 'AB';
           }
           return {
             ...rec,
@@ -240,12 +467,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               sscTheory: 'AB',
               engTheory: 'AB',
               optTheory: hasOpt ? 'AB' : '---',
-              vocTheory: '---',
+              vocTheory: isFilledMarkValue(curMatric.vocTheory) ? curMatric.vocTheory : '---',
               sciPractical: 'AB',
               sscLitAct: 'AB',
               sscPrWork: 'AB',
               optPractical: hasOpt ? 'AB' : '---',
-              vocPractical: '---',
+              vocPractical: isFilledMarkValue(curMatric.vocPractical) ? curMatric.vocPractical : '---',
             },
           };
         }
@@ -277,49 +504,122 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           }
         }
 
-        // Generate Matric Marks:
-        // MIL, SIL, MAT, ENG: Theory out of 100
-        const mil = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
-        const sil = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
-        const mat = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
-        const eng = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
+        const pickVal = (existing: string, generated: string, keepProtected: boolean) => {
+          if (keepProtected) return existing;
+          return !overwriteExisting && isFilledMarkValue(existing) ? existing.trim() : generated;
+        };
 
-        // SCI: Theory out of 80 + Practical out of 20
-        const sciTh = randInt(Math.round(80 * thPctMin), Math.round(80 * thPctMax));
-        const sciPr = randInt(15, 19);
+        const countSkip = (p: { teacher: boolean; manual: boolean }) => {
+          if (p.teacher) skippedTeacherSlots++;
+          else if (p.manual) skippedManualSlots++;
+        };
 
-        // SSC: Theory out of 80 + Literacy (10) + Project Work (10)
-        const sscTh = randInt(Math.round(80 * thPctMin), Math.round(80 * thPctMax));
-        const sscLit = randInt(8, 10);
-        const sscPr = randInt(8, 10);
+        countSkip(slotProtection.mil);
+        countSkip(slotProtection.sil);
+        countSkip(slotProtection.mat);
+        countSkip(slotProtection.sci);
+        countSkip(slotProtection.ssc);
+        countSkip(slotProtection.eng);
+        if (hasOpt) countSkip(slotProtection.opt);
 
-        const sciTot = sciTh + sciPr;
-        const sscTot = sscTh + sscLit + sscPr;
+        const milLocked = slotProtection.mil.teacher || slotProtection.mil.manual;
+        const silLocked = slotProtection.sil.teacher || slotProtection.sil.manual;
+        const matLocked = slotProtection.mat.teacher || slotProtection.mat.manual;
+        const sciLocked = slotProtection.sci.teacher || slotProtection.sci.manual;
+        const sscLocked = slotProtection.ssc.teacher || slotProtection.ssc.manual;
+        const engLocked = slotProtection.eng.teacher || slotProtection.eng.manual;
+        const optLocked = slotProtection.opt.teacher || slotProtection.opt.manual;
+
+        const milStr = pickVal(
+          curMatric.milTheory,
+          String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax))),
+          milLocked
+        );
+        const silStr = pickVal(
+          curMatric.silTheory,
+          String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax))),
+          silLocked
+        );
+        const matStr = pickVal(
+          curMatric.matTheory,
+          String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax))),
+          matLocked
+        );
+        const engStr = pickVal(
+          curMatric.engTheory,
+          String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax))),
+          engLocked
+        );
+
+        const sciThStr = pickVal(
+          curMatric.sciTheory,
+          String(randInt(Math.round(80 * thPctMin), Math.round(80 * thPctMax))),
+          sciLocked
+        );
+        const sciPrStr = pickVal(curMatric.sciPractical, String(randInt(15, 19)), sciLocked);
+
+        const sscThStr = pickVal(
+          curMatric.sscTheory,
+          String(randInt(Math.round(80 * thPctMin), Math.round(80 * thPctMax))),
+          sscLocked
+        );
+        const sscLitStr = pickVal(curMatric.sscLitAct, String(randInt(8, 10)), sscLocked);
+        const sscPrStr = pickVal(curMatric.sscPrWork, String(randInt(8, 10)), sscLocked);
+
+        const sciTot = (Number(sciThStr) || 0) + (Number(sciPrStr) || 0);
+        const sscTot = (Number(sscThStr) || 0) + (Number(sscLitStr) || 0) + (Number(sscPrStr) || 0);
 
         let optTh = '---';
         let optPr = '---';
+        let optTotStr = '';
         if (hasOpt) {
-          const optVal = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
-          optTh = String(optVal);
+          if (optLocked) {
+            optTh = curMatric.optTheory;
+            optPr = curMatric.optPractical;
+            const tot = (Number(optTh) || 0) + (Number(optPr) || 0);
+            optTotStr = isFilledMarkValue(optTh) || isFilledMarkValue(optPr) ? String(tot) : '';
+          } else {
+            const optConfig = findSubjectConfig(effectiveOptSubj);
+            const isOptPrac = optConfig
+              ? optConfig.hasPractical
+              : BSEB_10TH_OPTIONAL_PRACTICAL_PATTERNS.some((p) => p.test(effectiveOptSubj));
+
+            if (isOptPrac) {
+              const maxTh = optConfig?.maxTheory || 70;
+              const maxPr = optConfig?.maxPractical || 30;
+              const genOptTh = String(randInt(Math.round(maxTh * thPctMin), Math.round(maxTh * thPctMax)));
+              const genOptPr = String(randInt(Math.round(maxPr * 0.72), Math.max(1, maxPr - 1)));
+              optTh = pickVal(curMatric.optTheory, genOptTh, false);
+              optPr = pickVal(curMatric.optPractical, genOptPr, false);
+              optTotStr = String((Number(optTh) || 0) + (Number(optPr) || 0));
+            } else {
+              const genOptTh = String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax)));
+              optTh = pickVal(curMatric.optTheory, genOptTh, false);
+              optPr = !overwriteExisting && isFilledMarkValue(curMatric.optPractical)
+                ? curMatric.optPractical.trim()
+                : '---';
+              optTotStr = optTh;
+            }
+          }
         }
 
         const subjMarksDict: Record<string, string> = {
           ...(rec.subjectMarks || {}),
-          [milSubj]: String(mil),
-          [silSubj]: String(sil),
-          [matSubj]: String(mat),
+          [milSubj]: milStr,
+          [silSubj]: silStr,
+          [matSubj]: matStr,
           [sciSubj]: String(sciTot),
           [sscSubj]: String(sscTot),
-          [engSubj]: String(eng),
-          'HINDI': String(mil),
-          'SANSKRIT': String(sil),
-          'MATHEMATICS': String(mat),
+          [engSubj]: engStr,
+          'HINDI': milStr,
+          'SANSKRIT': silStr,
+          'MATHEMATICS': matStr,
           'SCIENCE': String(sciTot),
           'SOCIAL SCIENCE': String(sscTot),
-          'ENGLISH': String(eng),
+          'ENGLISH': engStr,
         };
-        if (hasOpt && optTh !== '---') {
-          subjMarksDict[rec.additionalSubject!.trim()] = optTh;
+        if (hasOpt && optTotStr) {
+          subjMarksDict[effectiveOptSubj] = optTotStr;
         }
 
         updatedCount++;
@@ -327,40 +627,146 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...rec,
           subjectMarks: subjMarksDict,
           matricSentUp: {
-            milTheory: String(mil),
-            silTheory: String(sil),
-            matTheory: String(mat),
-            sciTheory: String(sciTh),
-            sscTheory: String(sscTh),
-            engTheory: String(eng),
+            milTheory: milStr,
+            silTheory: silStr,
+            matTheory: matStr,
+            sciTheory: sciThStr,
+            sscTheory: sscThStr,
+            engTheory: engStr,
             optTheory: optTh,
-            vocTheory: '---',
-            sciPractical: String(sciPr),
-            sscLitAct: String(sscLit),
-            sscPrWork: String(sscPr),
+            vocTheory: isFilledMarkValue(curMatric.vocTheory) ? curMatric.vocTheory : '---',
+            sciPractical: sciPrStr,
+            sscLitAct: sscLitStr,
+            sscPrWork: sscPrStr,
             optPractical: optPr,
-            vocPractical: '---',
+            vocPractical: isFilledMarkValue(curMatric.vocPractical) ? curMatric.vocPractical : '---',
           },
         };
       } else {
         // 12th Intermediate Marks Posting
         const curInter = getEffectiveInterSentUp(rec);
-        if (!overwriteExisting && curInter.hasAnyMarks) {
+
+        // Respect edited subjects in interSentUp as well as root AdmitCardRecord fields
+        const l1Subj = isValidSubjectName(curInter.lang1Subject)
+          ? curInter.lang1Subject.trim()
+          : rec.langSubject1 || '306-Hindi';
+        const l2Subj = isValidSubjectName(curInter.lang2Subject)
+          ? curInter.lang2Subject.trim()
+          : rec.langSubject2 || '305-English';
+        const e1Subj = isValidSubjectName(curInter.elective1Subject)
+          ? curInter.elective1Subject.trim()
+          : rec.compulsorySubject1 || '117-PHYSICS';
+        const e2Subj = isValidSubjectName(curInter.elective2Subject)
+          ? curInter.elective2Subject.trim()
+          : rec.compulsorySubject2 || '118-CHEMISTRY';
+        const e3Subj = isValidSubjectName(curInter.elective3Subject)
+          ? curInter.elective3Subject.trim()
+          : rec.compulsorySubject3 || '119-BIOLOGY';
+
+        // Read Additional & Vocational subjects from BOTH interSentUp (Marks table) AND root record
+        const effectiveAdditionalSubject = isValidSubjectName(curInter.additionalSubject)
+          ? curInter.additionalSubject.trim()
+          : isValidSubjectName(rec.additionalSubject)
+          ? rec.additionalSubject.trim()
+          : '';
+        const hasAdditional = Boolean(effectiveAdditionalSubject);
+
+        const effectiveVocationalSubject = isValidSubjectName(curInter.vocationalSubject)
+          ? curInter.vocationalSubject.trim()
+          : '';
+        const hasVocational = Boolean(effectiveVocationalSubject);
+
+        const slotProtection = {
+          lang1: {
+            teacher: isSlotProtectedByTeacher(rec, 'lang1', l1Subj, isFilledMarkValue(curInter.lang1Marks)),
+            manual: isSubjectManuallySkipped(l1Subj),
+          },
+          lang2: {
+            teacher: isSlotProtectedByTeacher(rec, 'lang2', l2Subj, isFilledMarkValue(curInter.lang2Marks)),
+            manual: isSubjectManuallySkipped(l2Subj),
+          },
+          elective1: {
+            teacher: isSlotProtectedByTeacher(
+              rec,
+              'elective1',
+              e1Subj,
+              isFilledMarkValue(curInter.elective1Theory) || isFilledMarkValue(curInter.elective1Practical)
+            ),
+            manual: isSubjectManuallySkipped(e1Subj),
+          },
+          elective2: {
+            teacher: isSlotProtectedByTeacher(
+              rec,
+              'elective2',
+              e2Subj,
+              isFilledMarkValue(curInter.elective2Theory) || isFilledMarkValue(curInter.elective2Practical)
+            ),
+            manual: isSubjectManuallySkipped(e2Subj),
+          },
+          elective3: {
+            teacher: isSlotProtectedByTeacher(
+              rec,
+              'elective3',
+              e3Subj,
+              isFilledMarkValue(curInter.elective3Theory) || isFilledMarkValue(curInter.elective3Practical)
+            ),
+            manual: isSubjectManuallySkipped(e3Subj),
+          },
+          additional: {
+            teacher:
+              hasAdditional &&
+              isSlotProtectedByTeacher(
+                rec,
+                'additional',
+                effectiveAdditionalSubject,
+                isFilledMarkValue(curInter.additionalTheory) ||
+                  isFilledMarkValue(curInter.additionalPractical)
+              ),
+            manual: hasAdditional && isSubjectManuallySkipped(effectiveAdditionalSubject),
+          },
+          vocational: {
+            teacher:
+              hasVocational &&
+              isSlotProtectedByTeacher(
+                rec,
+                'vocational',
+                effectiveVocationalSubject,
+                isFilledMarkValue(curInter.vocationalTheory) ||
+                  isFilledMarkValue(curInter.vocationalPractical)
+              ),
+            manual: hasVocational && isSubjectManuallySkipped(effectiveVocationalSubject),
+          },
+        };
+
+        const anyProtectedSlot = Object.values(slotProtection).some((p) => p.teacher || p.manual);
+
+        // If Overwrite is OFF, still fill any non-protected missing fields
+        const interMissingAny =
+          (!slotProtection.lang1.teacher && !slotProtection.lang1.manual && !isFilledMarkValue(curInter.lang1Marks)) ||
+          (!slotProtection.lang2.teacher && !slotProtection.lang2.manual && !isFilledMarkValue(curInter.lang2Marks)) ||
+          (!slotProtection.elective1.teacher &&
+            !slotProtection.elective1.manual &&
+            !isFilledMarkValue(curInter.elective1Theory)) ||
+          (!slotProtection.elective2.teacher &&
+            !slotProtection.elective2.manual &&
+            !isFilledMarkValue(curInter.elective2Theory)) ||
+          (!slotProtection.elective3.teacher &&
+            !slotProtection.elective3.manual &&
+            !isFilledMarkValue(curInter.elective3Theory)) ||
+          (hasAdditional &&
+            !slotProtection.additional.teacher &&
+            !slotProtection.additional.manual &&
+            !isFilledMarkValue(curInter.additionalTheory)) ||
+          (hasVocational &&
+            !slotProtection.vocational.teacher &&
+            !slotProtection.vocational.manual &&
+            !isFilledMarkValue(curInter.vocationalTheory));
+
+        if (!overwriteExisting && !interMissingAny) {
           return rec;
         }
 
-        const l1Subj = rec.langSubject1 || '306-Hindi';
-        const l2Subj = rec.langSubject2 || '305-English';
-        const e1Subj = rec.compulsorySubject1 || '117-PHYSICS';
-        const e2Subj = rec.compulsorySubject2 || '118-CHEMISTRY';
-        const e3Subj = rec.compulsorySubject3 || '119-BIOLOGY';
-        const hasAdditional = Boolean(
-          rec.additionalSubject &&
-          rec.additionalSubject.trim() !== '' &&
-          rec.additionalSubject.trim() !== '---'
-        );
-
-        if (isRandomAbsent) {
+        if (isRandomAbsent && !anyProtectedSlot && (overwriteExisting || !curInter.hasAnyMarks)) {
           updatedCount++;
           const subjMarksDict: Record<string, string> = {
             ...(rec.subjectMarks || {}),
@@ -371,10 +777,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             [e3Subj]: 'AB',
           };
           if (hasAdditional) {
-            subjMarksDict[rec.additionalSubject!.trim()] = 'AB';
+            subjMarksDict[effectiveAdditionalSubject] = 'AB';
+          }
+          if (hasVocational) {
+            subjMarksDict[effectiveVocationalSubject] = 'AB';
           }
           return {
             ...rec,
+            additionalSubject: hasAdditional ? effectiveAdditionalSubject : '',
             subjectMarks: subjMarksDict,
             interSentUp: {
               lang1Subject: l1Subj,
@@ -390,12 +800,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               elective3Subject: e3Subj,
               elective3Theory: 'AB',
               elective3Practical: 'AB',
-              additionalSubject: rec.additionalSubject || '---',
+              additionalSubject: hasAdditional ? effectiveAdditionalSubject : '---',
               additionalTheory: hasAdditional ? 'AB' : '---',
               additionalPractical: hasAdditional ? 'AB' : '---',
-              vocationalSubject: '---',
-              vocationalTheory: '---',
-              vocationalPractical: '---',
+              vocationalSubject: hasVocational ? effectiveVocationalSubject : '---',
+              vocationalTheory: hasVocational ? 'AB' : '---',
+              vocationalPractical: hasVocational ? 'AB' : '---',
               resultStatus: 'NON SENT-UP',
             },
           };
@@ -428,67 +838,143 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           }
         }
 
-        // Lang 1 & Lang 2: Out of 100
-        const l1 = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
-        const l2 = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
+        const pickVal = (existing: string, generated: string, keepProtected: boolean) => {
+          if (keepProtected) return existing;
+          return !overwriteExisting && isFilledMarkValue(existing) ? existing.trim() : generated;
+        };
 
-        // Helper to generate theory + practical for electives & additional
-        const genInterSubjMarks = (subjName: string) => {
-          const config = subjectConfigs[subjName];
-          const isPrac = config ? config.hasPractical : BSEB_12TH_PRACTICAL_PATTERNS.some((p) => p.test(subjName));
+        const countSkip = (p: { teacher: boolean; manual: boolean }) => {
+          if (p.teacher) skippedTeacherSlots++;
+          else if (p.manual) skippedManualSlots++;
+        };
+
+        countSkip(slotProtection.lang1);
+        countSkip(slotProtection.lang2);
+        countSkip(slotProtection.elective1);
+        countSkip(slotProtection.elective2);
+        countSkip(slotProtection.elective3);
+        if (hasAdditional) countSkip(slotProtection.additional);
+        if (hasVocational) countSkip(slotProtection.vocational);
+
+        const l1Locked = slotProtection.lang1.teacher || slotProtection.lang1.manual;
+        const l2Locked = slotProtection.lang2.teacher || slotProtection.lang2.manual;
+        const e1Locked = slotProtection.elective1.teacher || slotProtection.elective1.manual;
+        const e2Locked = slotProtection.elective2.teacher || slotProtection.elective2.manual;
+        const e3Locked = slotProtection.elective3.teacher || slotProtection.elective3.manual;
+        const addLocked = slotProtection.additional.teacher || slotProtection.additional.manual;
+        const vocLocked = slotProtection.vocational.teacher || slotProtection.vocational.manual;
+
+        // Lang 1 & Lang 2: Out of 100
+        const l1Str = pickVal(
+          curInter.lang1Marks,
+          String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax))),
+          l1Locked
+        );
+        const l2Str = pickVal(
+          curInter.lang2Marks,
+          String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax))),
+          l2Locked
+        );
+
+        // Helper to generate theory + practical for electives, additional & vocational
+        const genInterSubjMarks = (
+          subjName: string,
+          existingTh: string,
+          existingPr: string,
+          keepProtected: boolean
+        ) => {
+          if (keepProtected) {
+            return { th: existingTh, pr: existingPr };
+          }
+          const config = findSubjectConfig(subjName);
+          const isPrac = config
+            ? config.hasPractical
+            : BSEB_12TH_PRACTICAL_PATTERNS.some((p) => p.test(subjName));
+
           if (isPrac) {
-            const th = randInt(Math.round(70 * thPctMin), Math.round(70 * thPctMax));
-            const pr = randInt(22, 29);
-            return { th: String(th), pr: String(pr) };
+            const genTh = String(randInt(Math.round(70 * thPctMin), Math.round(70 * thPctMax)));
+            const genPr = String(randInt(22, 29));
+            return {
+              th: pickVal(existingTh, genTh, false),
+              pr: pickVal(existingPr, genPr, false),
+            };
           } else {
-            const th = randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax));
-            return { th: String(th), pr: '0' };
+            const genTh = String(randInt(Math.round(100 * thPctMin), Math.round(100 * thPctMax)));
+            return {
+              th: pickVal(existingTh, genTh, false),
+              pr: !overwriteExisting && isFilledMarkValue(existingPr) ? existingPr.trim() : '0',
+            };
           }
         };
 
-        const e1 = genInterSubjMarks(e1Subj);
-        const e2 = genInterSubjMarks(e2Subj);
-        const e3 = genInterSubjMarks(e3Subj);
+        const e1 = genInterSubjMarks(e1Subj, curInter.elective1Theory, curInter.elective1Practical, e1Locked);
+        const e2 = genInterSubjMarks(e2Subj, curInter.elective2Theory, curInter.elective2Practical, e2Locked);
+        const e3 = genInterSubjMarks(e3Subj, curInter.elective3Theory, curInter.elective3Practical, e3Locked);
 
-        const e1Tot = Number(e1.th) + (Number(e1.pr) || 0);
-        const e2Tot = Number(e2.th) + (Number(e2.pr) || 0);
-        const e3Tot = Number(e3.th) + (Number(e3.pr) || 0);
+        const e1Tot = (Number(e1.th) || 0) + (Number(e1.pr) || 0);
+        const e2Tot = (Number(e2.th) || 0) + (Number(e2.pr) || 0);
+        const e3Tot = (Number(e3.th) || 0) + (Number(e3.pr) || 0);
 
         let addTheory = '---';
         let addPractical = '---';
         let addTotStr = '';
 
         if (hasAdditional) {
-          const addSubj = rec.additionalSubject!.trim();
-          const addGen = genInterSubjMarks(addSubj);
+          const addGen = genInterSubjMarks(
+            effectiveAdditionalSubject,
+            curInter.additionalTheory,
+            curInter.additionalPractical,
+            addLocked
+          );
           addTheory = addGen.th;
           addPractical = addGen.pr;
-          const addTot = Number(addGen.th) + (Number(addGen.pr) || 0);
-          addTotStr = String(addTot);
+          const addTot = (Number(addGen.th) || 0) + (Number(addGen.pr) || 0);
+          addTotStr = isFilledMarkValue(addGen.th) || isFilledMarkValue(addGen.pr) ? String(addTot) : '';
+        }
+
+        let vocTheory = '---';
+        let vocPractical = '---';
+        let vocTotStr = '';
+
+        if (hasVocational) {
+          const vocGen = genInterSubjMarks(
+            effectiveVocationalSubject,
+            curInter.vocationalTheory,
+            curInter.vocationalPractical,
+            vocLocked
+          );
+          vocTheory = vocGen.th;
+          vocPractical = vocGen.pr;
+          const vocTot = (Number(vocGen.th) || 0) + (Number(vocGen.pr) || 0);
+          vocTotStr = isFilledMarkValue(vocGen.th) || isFilledMarkValue(vocGen.pr) ? String(vocTot) : '';
         }
 
         const subjMarksDict: Record<string, string> = {
           ...(rec.subjectMarks || {}),
-          [l1Subj]: String(l1),
-          [l2Subj]: String(l2),
+          [l1Subj]: l1Str,
+          [l2Subj]: l2Str,
           [e1Subj]: String(e1Tot),
           [e2Subj]: String(e2Tot),
           [e3Subj]: String(e3Tot),
         };
 
         if (hasAdditional && addTotStr) {
-          subjMarksDict[rec.additionalSubject!.trim()] = addTotStr;
+          subjMarksDict[effectiveAdditionalSubject] = addTotStr;
+        }
+        if (hasVocational && vocTotStr) {
+          subjMarksDict[effectiveVocationalSubject] = vocTotStr;
         }
 
         updatedCount++;
         return {
           ...rec,
+          additionalSubject: hasAdditional ? effectiveAdditionalSubject : '',
           subjectMarks: subjMarksDict,
           interSentUp: {
             lang1Subject: l1Subj,
-            lang1Marks: String(l1),
+            lang1Marks: l1Str,
             lang2Subject: l2Subj,
-            lang2Marks: String(l2),
+            lang2Marks: l2Str,
             elective1Subject: e1Subj,
             elective1Theory: e1.th,
             elective1Practical: e1.pr,
@@ -498,12 +984,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             elective3Subject: e3Subj,
             elective3Theory: e3.th,
             elective3Practical: e3.pr,
-            additionalSubject: rec.additionalSubject || '---',
+            additionalSubject: hasAdditional ? effectiveAdditionalSubject : '---',
             additionalTheory: addTheory,
             additionalPractical: addPractical,
-            vocationalSubject: '---',
-            vocationalTheory: '---',
-            vocationalPractical: '---',
+            vocationalSubject: hasVocational ? effectiveVocationalSubject : '---',
+            vocationalTheory: vocTheory,
+            vocationalPractical: vocPractical,
             resultStatus: 'SENT-UP',
           },
         };
@@ -511,8 +997,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
 
     onUpdateRecords(updatedRecords);
+    onRandomMarksApplied?.({
+      updatedCount,
+      skippedTeacherSlots,
+      skippedManualSlots,
+      preset: postingPreset,
+    });
+    const skipParts: string[] = [];
+    if (skippedTeacherSlots > 0) {
+      skipParts.push(`${skippedTeacherSlots} teacher-entered subject marks preserved`);
+    }
+    if (skippedManualSlots > 0) {
+      skipParts.push(`${skippedManualSlots} manually skipped`);
+    }
     setNoticeMessage(
-      `✓ Successfully updated random marks for ${updatedCount} ${activeModule === 'MATRIC' ? '10th Matric' : '12th Intermediate'} students.`
+      `✓ Updated random marks for ${updatedCount} ${activeModule === 'MATRIC' ? '10th Matric' : '12th Intermediate'} students${skipParts.length > 0 ? ` (${skipParts.join(', ')})` : ''}.`
     );
   };
 
@@ -530,11 +1029,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...rec,
           matricSentUp: undefined,
           subjectMarks: {},
+          teacherEnteredSlots: [],
         };
       } else {
+        const curInter = getEffectiveInterSentUp(rec);
+        const keptAdd = isValidSubjectName(curInter.additionalSubject)
+          ? curInter.additionalSubject.trim()
+          : isValidSubjectName(rec.additionalSubject)
+          ? rec.additionalSubject.trim()
+          : '';
+        const keptVoc = isValidSubjectName(curInter.vocationalSubject)
+          ? curInter.vocationalSubject.trim()
+          : '';
         return {
           ...rec,
-          interSentUp: undefined,
+          additionalSubject: keptAdd,
+          teacherEnteredSlots: [],
+          interSentUp: keptVoc
+            ? {
+                ...curInter,
+                lang1Marks: '',
+                lang2Marks: '',
+                elective1Theory: '',
+                elective1Practical: '',
+                elective2Theory: '',
+                elective2Practical: '',
+                elective3Theory: '',
+                elective3Practical: '',
+                additionalSubject: keptAdd || '---',
+                additionalTheory: '',
+                additionalPractical: '',
+                vocationalSubject: keptVoc,
+                vocationalTheory: '',
+                vocationalPractical: '',
+              }
+            : undefined,
           subjectMarks: {},
         };
       }
@@ -802,8 +1331,95 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Simulation Options */}
+              {/* Simulation & Teacher Protection Options */}
               <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={skipTeacherEnteredSubjects}
+                      onChange={(e) => setSkipTeacherEnteredSubjects(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded-md border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="font-bold text-emerald-950 flex items-center gap-1.5">
+                        <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+                        <span>Skip Teacher-Entered Subjects (Recommended)</span>
+                      </span>
+                      <p className="text-[11px] text-emerald-800">
+                        Jis subject me Teachers ne marks entry ki hai usko Random Marks Generator bilkul touch nahi karega (Overwrite ON hone par bhi teacher ke marks safe rahenge).
+                      </p>
+                    </div>
+                  </label>
+
+                  {(teacherProtectedStats.explicitSlotEntries > 0 ||
+                    teacherProtectedStats.assignedSubjectLabels.length > 0) && (
+                    <div className="pl-6 text-[11px] text-emerald-900/90 space-y-0.5">
+                      {teacherProtectedStats.explicitSlotEntries > 0 && (
+                        <div>
+                          Protected entries:{' '}
+                          <span className="font-bold font-mono">
+                            {teacherProtectedStats.explicitSlotEntries}
+                          </span>{' '}
+                          subject marks across{' '}
+                          <span className="font-bold font-mono">
+                            {teacherProtectedStats.studentsWithTeacherMarks}
+                          </span>{' '}
+                          students
+                        </div>
+                      )}
+                      {teacherProtectedStats.assignedSubjectLabels.length > 0 && (
+                        <div className="truncate">
+                          Active teacher subjects:{' '}
+                          <span className="font-semibold">
+                            {teacherProtectedStats.assignedSubjectLabels.join(', ')}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {uniqueSubjectsInBatch.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-700">
+                        Manually Skip Specific Subjects (Optional):
+                      </span>
+                      {manualSkippedSubjectKeys.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setManualSkippedSubjectKeys([])}
+                          className="text-[11px] font-semibold text-indigo-600 hover:underline"
+                        >
+                          Clear ({manualSkippedSubjectKeys.length})
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {uniqueSubjectsInBatch.map((subj) => {
+                        const canon = canonicalSubjectKey(subj) || normSubjLookupKey(subj);
+                        const isSkipped = manualSkippedSubjectKeys.includes(canon);
+                        return (
+                          <button
+                            key={subj}
+                            type="button"
+                            onClick={() => toggleManualSkipSubject(subj)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                              isSkipped
+                                ? 'border-amber-500 bg-amber-100 text-amber-950'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {isSkipped && <Check className="h-3 w-3 text-amber-700" />}
+                            <span>{subj}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
