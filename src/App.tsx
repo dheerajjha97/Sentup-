@@ -13,6 +13,8 @@ import {
   RotateCcw,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  Download,
   AlertCircle,
   Check,
   BookOpen,
@@ -217,6 +219,7 @@ export default function App() {
   const [clerkStudentsLoading, setClerkStudentsLoading] = useState<boolean>(false);
   const [clerkStudentsError, setClerkStudentsError] = useState<string>('');
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [isDrawerReportsOpen, setIsDrawerReportsOpen] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<AdmitCardRecord | null>(null);
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -2018,6 +2021,33 @@ export default function App() {
               </div>
             </div>
 
+            {/* Pinned Highlighted Top Action: Marks Posting Settings & Tagging */}
+            <div className="px-3 pt-3 pb-2 border-b border-amber-200/70 bg-amber-50/40">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsDrawerOpen(false);
+                  setIsSettingsOpen(true);
+                }}
+                className="group flex w-full items-center justify-between gap-2.5 rounded-xl border border-amber-300 bg-gradient-to-r from-amber-50 via-white to-indigo-50 px-3 py-2.5 text-left shadow-xs transition-all hover:border-amber-400 hover:shadow-sm active:scale-[0.99]"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500 text-white shadow-2xs group-hover:bg-amber-600 transition-colors">
+                    <Settings className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-slate-900 leading-tight truncate">
+                      Marks Posting Settings &amp; Tagging
+                    </div>
+                    <div className="text-[10px] font-medium text-amber-800/90 leading-tight mt-0.5 truncate">
+                      Random Marks · Practical · Subject Tags
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="h-4 w-4 shrink-0 text-amber-700 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            </div>
+
             {/* Dedicated Module Switcher in Drawer */}
             <div className="p-3 border-b border-slate-100 bg-slate-50/70">
               <div className="px-1 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -2246,285 +2276,232 @@ export default function App() {
                 <span>Add Student ({activeModule === 'INTERMEDIATE' ? '12th' : '10th'})</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setIsDrawerOpen(false);
-                  setIsSettingsOpen(true);
-                }}
-                className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-semibold bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
-              >
-                <Settings className="h-4 w-4 text-indigo-600" />
-                <span>Marks Posting Settings & Tagging</span>
-              </button>
-
               <PWAInstallButton variant="drawer" onAction={() => setIsDrawerOpen(false)} />
 
               {currentModuleRecords.length > 0 &&
-                (effectiveAdminFeatures.excelDownload || effectiveAdminFeatures.pdfDownload) && (
-                <>
-                  {activeModule === 'INTERMEDIATE' ? (
-                    <>
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportToExcel(currentModuleRecords, {
-                            mode: 'BSEB_12TH_SENTUP',
-                            customFormat,
-                            filenamePrefix: '12th_Sent-Up_Exam.-2026_Annual-2027',
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-                        <span>Download 12th Excel</span>
-                      </button>
+                (effectiveAdminFeatures.excelDownload ||
+                  effectiveAdminFeatures.pdfDownload ||
+                  effectiveAdminFeatures.completeZipDownload) && (
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsDrawerReportsOpen((prev) => !prev)}
+                    aria-expanded={isDrawerReportsOpen}
+                    className={`flex w-full items-center justify-between rounded-xl border px-3 py-2.5 text-xs font-bold transition-colors ${
+                      isDrawerReportsOpen
+                        ? 'border-indigo-200 bg-indigo-50/80 text-indigo-900'
+                        : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Download className="h-4 w-4 text-indigo-600" />
+                      <span>
+                        Download Reports ({activeModule === 'INTERMEDIATE' ? '12th' : '10th'})
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="rounded-md bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 border border-indigo-100">
+                        {activeModule === 'INTERMEDIATE' ? '3' : '4'}
+                      </span>
+                      <ChevronDown
+                        className={`h-4 w-4 text-slate-500 transition-transform duration-200 ${
+                          isDrawerReportsOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  {isDrawerReportsOpen && (
+                    <div className="mt-1.5 rounded-xl border border-slate-200 bg-slate-50/80 p-2 space-y-1.5">
+                      {effectiveAdminFeatures.completeZipDownload && (
+                        <button
+                          type="button"
+                          disabled={Boolean(zipPackStatus)}
+                          onClick={() => {
+                            setIsDrawerOpen(false);
+                            handleDownloadAdminCompletePack();
+                          }}
+                          className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-[11px] font-bold text-white shadow-2xs hover:bg-indigo-700 disabled:opacity-60 transition-colors"
+                        >
+                          {zipPackStatus ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FolderArchive className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {zipPackStatus ? zipPackStatus : 'All Reports Complete ZIP Pack'}
+                          </span>
+                        </button>
                       )}
 
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportSentUp12thPdf(
-                            currentModuleRecords,
-                            '12th_Sent-Up_Exam.-2026_Annual-2027',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-indigo-900" />
-                        <span>Download 12th PDF</span>
-                      </button>
+                      {(effectiveAdminFeatures.pdfDownload || effectiveAdminFeatures.excelDownload) && (
+                        <div className="space-y-1">
+                          {(activeModule === 'INTERMEDIATE'
+                            ? [
+                                {
+                                  key: 'sentup-12',
+                                  label: '12th Sent-Up Panji',
+                                  onPdf: () =>
+                                    exportSentUp12thPdf(
+                                      currentModuleRecords,
+                                      '12th_Sent-Up_Exam.-2026_Annual-2027',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportToExcel(currentModuleRecords, {
+                                      mode: 'BSEB_12TH_SENTUP',
+                                      customFormat,
+                                      filenamePrefix: '12th_Sent-Up_Exam.-2026_Annual-2027',
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                    }),
+                                },
+                                {
+                                  key: 'absent-12',
+                                  label: 'Absent Students',
+                                  onPdf: () =>
+                                    exportAbsent12thPdf(
+                                      currentModuleRecords,
+                                      '12th_Absent_Students_Exam-2026_Annual-2027',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportAbsent12thExcel(currentModuleRecords, {
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                      filenamePrefix: '12th_Absent_Students_Exam-2026_Annual-2027',
+                                    }),
+                                },
+                                {
+                                  key: 'vocational-12',
+                                  label: 'Vocational List',
+                                  onPdf: () =>
+                                    exportVocational12thPdf(
+                                      currentModuleRecords,
+                                      '12th_Vocational_Exam-2026_Annual-2027',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportVocational12thExcel(currentModuleRecords, {
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                      filenamePrefix: '12th_Vocational_Exam-2026_Annual-2027',
+                                    }),
+                                },
+                              ]
+                            : [
+                                {
+                                  key: 'sentup-10',
+                                  label: '10th Sent-Up Panji',
+                                  onPdf: () =>
+                                    exportSentUp10thPdf(
+                                      currentModuleRecords,
+                                      '10th_Sent-Up_Exam.-2026_BSEB',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportToExcel(currentModuleRecords, {
+                                      mode: 'BSEB_10TH_SENTUP',
+                                      customFormat,
+                                      filenamePrefix: '10th_Sent-Up_Exam.-2026_BSEB',
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                    }),
+                                },
+                                {
+                                  key: 'absent-10',
+                                  label: 'Matric Absent',
+                                  onPdf: () =>
+                                    exportAbsent10thPdf(
+                                      currentModuleRecords,
+                                      '10th_Absent_Students_Exam-2026_Annual-2027',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportAbsent10thExcel(currentModuleRecords, {
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                      filenamePrefix: '10th_Absent_Students_Exam-2026_Annual-2027',
+                                    }),
+                                },
+                                {
+                                  key: 'blind-sentup-10',
+                                  label: 'Blind Sent-Up',
+                                  onPdf: () =>
+                                    exportVisuallyImpairedSentUp10thPdf(
+                                      currentModuleRecords,
+                                      '10th_Visually_Impaired_Sent-up_Exam-2026_Annual-2027',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportVisuallyImpairedSentUp10thExcel(currentModuleRecords, {
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                      filenamePrefix:
+                                        '10th_Visually_Impaired_Sent-up_Exam-2026_Annual-2027',
+                                    }),
+                                },
+                                {
+                                  key: 'blind-absent-10',
+                                  label: 'Blind Absent',
+                                  onPdf: () =>
+                                    exportVisuallyImpairedAbsent10thPdf(
+                                      currentModuleRecords,
+                                      '10th_Visually_Impaired_Non_Sent-up_Exam-2026_Annual-2027',
+                                      { annualYear: '2027', sentUpYear: '2026' }
+                                    ),
+                                  onExcel: () =>
+                                    exportVisuallyImpairedAbsent10thExcel(currentModuleRecords, {
+                                      annualYear: '2027',
+                                      sentUpYear: '2026',
+                                      filenamePrefix:
+                                        '10th_Visually_Impaired_Non_Sent-up_Exam-2026_Annual-2027',
+                                    }),
+                                },
+                              ]
+                          ).map((report) => (
+                            <div
+                              key={report.key}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 border border-slate-200/80"
+                            >
+                              <span className="text-[11px] font-semibold text-slate-700 truncate">
+                                {report.label}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {effectiveAdminFeatures.pdfDownload && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setIsDrawerOpen(false);
+                                      report.onPdf();
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50/70 px-2 py-1 text-[10px] font-bold text-rose-700 hover:bg-rose-100 transition-colors"
+                                  >
+                                    <FileText className="h-3 w-3" />
+                                    <span>PDF</span>
+                                  </button>
+                                )}
+                                {effectiveAdminFeatures.excelDownload && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setIsDrawerOpen(false);
+                                      report.onExcel();
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100 transition-colors"
+                                  >
+                                    <FileSpreadsheet className="h-3 w-3" />
+                                    <span>Excel</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       )}
-
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportAbsent12thPdf(
-                            currentModuleRecords,
-                            '12th_Absent_Students_Exam-2026_Annual-2027',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-rose-700" />
-                        <span>Download Absent PDF</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportAbsent12thExcel(currentModuleRecords, {
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                            filenamePrefix: '12th_Absent_Students_Exam-2026_Annual-2027',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-teal-700" />
-                        <span>Download Absent Excel</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportVocational12thPdf(
-                            currentModuleRecords,
-                            '12th_Vocational_Exam-2026_Annual-2027',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-purple-700" />
-                        <span>Download Vocational PDF</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportVocational12thExcel(currentModuleRecords, {
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                            filenamePrefix: '12th_Vocational_Exam-2026_Annual-2027',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-indigo-700" />
-                        <span>Download Vocational Excel</span>
-                      </button>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportToExcel(currentModuleRecords, {
-                            mode: 'BSEB_10TH_SENTUP',
-                            customFormat,
-                            filenamePrefix: '10th_Sent-Up_Exam.-2026_BSEB',
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-                        <span>Download 10th Excel</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportSentUp10thPdf(
-                            currentModuleRecords,
-                            '10th_Sent-Up_Exam.-2026_BSEB',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-indigo-900" />
-                        <span>Download 10th PDF</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportAbsent10thPdf(
-                            currentModuleRecords,
-                            '10th_Absent_Students_Exam-2026_Annual-2027',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-rose-700" />
-                        <span>Download Matric Absent PDF</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportAbsent10thExcel(currentModuleRecords, {
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                            filenamePrefix: '10th_Absent_Students_Exam-2026_Annual-2027',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-teal-700" />
-                        <span>Download Matric Absent Excel</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportVisuallyImpairedSentUp10thPdf(
-                            currentModuleRecords,
-                            '10th_Visually_Impaired_Sent-up_Exam-2026_Annual-2027',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-purple-700" />
-                        <span>Download Blind Sent-Up PDF</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportVisuallyImpairedSentUp10thExcel(currentModuleRecords, {
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                            filenamePrefix: '10th_Visually_Impaired_Sent-up_Exam-2026_Annual-2027',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-indigo-700" />
-                        <span>Download Blind Sent-Up Excel</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.pdfDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportVisuallyImpairedAbsent10thPdf(
-                            currentModuleRecords,
-                            '10th_Visually_Impaired_Non_Sent-up_Exam-2026_Annual-2027',
-                            { annualYear: '2027', sentUpYear: '2026' }
-                          );
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileText className="h-4 w-4 text-amber-700" />
-                        <span>Download Blind Absent PDF</span>
-                      </button>
-                      )}
-
-                      {effectiveAdminFeatures.excelDownload && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsDrawerOpen(false);
-                          exportVisuallyImpairedAbsent10thExcel(currentModuleRecords, {
-                            annualYear: '2027',
-                            sentUpYear: '2026',
-                            filenamePrefix: '10th_Visually_Impaired_Non_Sent-up_Exam-2026_Annual-2027',
-                          });
-                        }}
-                        className="flex w-full items-center gap-3 rounded-full px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <FileSpreadsheet className="h-4 w-4 text-cyan-700" />
-                        <span>Download Blind Absent Excel</span>
-                      </button>
-                      )}
-                    </>
+                    </div>
                   )}
-                </>
+                </div>
               )}
             </nav>
           </motion.aside>
