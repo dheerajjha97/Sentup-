@@ -226,10 +226,16 @@ function clusterItemsIntoLines(items: PdfTextItem[], yTolerance = 4.5): VisualLi
 }
 
 const KNOWN_ANY_FIELD_LABEL_RE =
-  /(bseb\s*unique\s*id|unique\s*id|school\s*name|college\s*\/?\s*\+?\s*2|name\s*of\s*school|student['’]?s?\s*name|candidate['’]?s?\s*name|mother['’]?s?\s*name|father['’]?s?\s*name|aadha?r|date\s*of\s*birth|\bd\.?o\.?b\.?\b|marital\s*status|\bgender\b|\bsex\b|student\s*category|registration\s*(no|number)|listing\s*(no|number)|roll\s*code|roll\s*(no|number)|exam(ination)?\s*cent(re|er)|caste\s*category|differently\s*abled|divyang|faculty|यूनिक\s*आईडी|विद्यालय\s*का\s*नाम|महाविद्यालय|परीक्षार्थी\s*का\s*नाम|छात्र\s*का\s*नाम|माता\s*का\s*नाम|पिता\s*का\s*नाम|आधार|जन्म\s*तिथि|वैवाहिक|लिंग|कोटि|पंजीयन|सूचीकरण|जाति|दिव्यांग|रौल\s*कोड|रोल\s*कोड|रौल\s*नम्बर|रोल\s*नंबर|परीक्षा\s*केन्द्र|संकाय)/i;
+  /(bseb\s*unique\s*id|unique\s*id|school\s*(?:code\s*(?:&|and)?\s*)?name|college\s*\/?\s*\+?\s*2(?:\s*school)?|name\s*of\s*(?:the\s*)?(?:school|college|institution|student|candidate|examinee|mother|father)|institution\s*name|student['’]?s?\s*name|candidate['’]?s?\s*name|examinee['’]?s?\s*name|pupil['’]?s?\s*name|mother['’]?s?\s*name|father['’]?s?\s*name|aadha?r|date\s*of\s*birth|\bd\.?o\.?b\.?\b|marital\s*status|\bgender\b|\bsex\b|student\s*category|registration\s*(no|number)|listing\s*(no|number)|roll\s*code|roll\s*(no|number)|exam(ination)?\s*cent(re|er)|caste\s*category|differently\s*abled|divyang|faculty|यूनिक\s*आईडी|विद्यालय\s*का\s*नाम|महाविद्यालय|परीक्षार्थी\s*(?:\/?\s*छात्र)?\s*का\s*नाम|छात्र\s*(?:\/?\s*छात्रा)?\s*का\s*नाम|छात्रा\s*का\s*नाम|माता\s*का\s*नाम|माँ\s*का\s*नाम|पिता\s*का\s*नाम|आधार|जन्म\s*तिथि|वैवाहिक|लिंग|कोटि|पंजीयन|सूचीकरण|जाति|दिव्यांग|रौल\s*कोड|रोल\s*कोड|रौल\s*नम्बर|रोल\s*नंबर|परीक्षा\s*केन्द्र|संकाय)/i;
 
 const HEADER_OR_FOOTER_NOISE_RE =
   /(bihar\s*school\s*examination|annual\s*(secondary|intermediate)|dummy\s*admit\s*card|admit\s*card|प्रवेश\s*पत्र|डमी\s*प्रवेश|बिहार\s*विद्यालय\s*परीक्षा|controller\s*of\s*exam|signature\s*of|principal|instructions|निर्देश|subject\s*offered|विषय\s*विवरण|compulsory|elective|additional|optional|language\s*subject)/i;
+
+const SCHOOL_INSTITUTION_KEYWORD_RE =
+  /(?:\b(?:SCHOOL|SCH00L|VIDYALAYA?|VIDAYALAYA?|VIDAYLAYA?|VIDAYALA|VIDYALA|MAHAVIDYALAYA?|COLLEGE?|COLLEG|HIGH\s*SEC(?:ONDARY)?|HIGHER\s*SEC(?:ONDARY)?|SR\.?\s*SEC|SENIOR\s*SEC|UCHCH|UTKRAMIT|MADHYAMIK|MADHYMIK|ACADEMY|CONVENT|VIDYAPEETH|SHIKSHA\s*(?:NIKETAN|KENDRA|SANSTHAN)|RAJKIYA(?:KRIT)?|U\.?\s*M\.?\s*[VS]\.?|U\.?\s*H\.?\s*S\.?|H\s*\/\s*S|H\.?\s*S\.?)\b|(?:^|[\s\-(])(?:\+2|10\s*\+\s*2)(?:[\s\-).,]|$))/i;
+
+const SCHOOL_LOCATION_CONTINUATION_RE =
+  /(?:\b(?:DIST\.?|DISTRICT|BLOCK|ANCHAL|SUB-?DIV(?:ISION)?|THANA|P\.?\s*O\.?|P\.?\s*S\.?|VILL\.?|BIHAR)\b|\(BIHAR\)|^[A-Za-z][A-Za-z\s.'-]{1,35},\s*[A-Za-z]{3,})/i;
 
 /**
  * Strips leading colons, dashes, Hindi label fragments, and whitespace from an extracted field value.
@@ -276,6 +282,36 @@ function extractLabeledValue(
 }
 
 /**
+ * Detects whether a raw/cleaned line represents a school or college name (and never a student/parent name).
+ */
+function looksLikeSchoolOrCollegeName(raw: string): boolean {
+  const s = stripLeadingLabelDecor(raw)
+    .replace(/[\u0900-\u097F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return false;
+  if (HEADER_OR_FOOTER_NOISE_RE.test(s)) return false;
+  if (/^(R-)?[A-Z0-9]{4,6}-\d{4,10}-\d{2}/i.test(s)) return false;
+  if (/^\d{12,13}$/.test(s.replace(/[\s-]/g, ''))) return false;
+  if (/^\d{4,6}\s*(?:[-–:.]\s*|\s+)(?:\+?\s*2|10\s*\+\s*2|[A-Za-z]{2,})/i.test(s)) {
+    return true;
+  }
+  return SCHOOL_INSTITUTION_KEYWORD_RE.test(s);
+}
+
+function looksLikeSchoolContinuationLine(raw: string): boolean {
+  const s = stripLeadingLabelDecor(raw)
+    .replace(/[\u0900-\u097F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return false;
+  if (HEADER_OR_FOOTER_NOISE_RE.test(s) || KNOWN_ANY_FIELD_LABEL_RE.test(s)) return false;
+  if (/^(R-)?[A-Z0-9]{4,6}-\d{4,10}-\d{2}/i.test(s)) return false;
+  if (/^\d{12,13}$/.test(s.replace(/[\s-]/g, ''))) return false;
+  return looksLikeSchoolOrCollegeName(s) || SCHOOL_LOCATION_CONTINUATION_RE.test(s);
+}
+
+/**
  * Validates whether a string is a plausible person/school name rather than an ID, date, gender, or label.
  */
 function isNonNamePattern(raw: string): boolean {
@@ -296,13 +332,14 @@ function isNonNamePattern(raw: string): boolean {
 }
 
 function cleanPersonNameValue(raw: string): string {
+  if (looksLikeSchoolOrCollegeName(raw) || looksLikeSchoolContinuationLine(raw)) return '';
   const stripped = stripLeadingLabelDecor(raw)
     .replace(/[\u0900-\u097F]+/g, ' ')
     .replace(/^[^A-Za-z]+/, '')
     .replace(/[^A-Za-z.\s'()-]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!stripped || isNonNamePattern(stripped)) return '';
+  if (!stripped || isNonNamePattern(stripped) || looksLikeSchoolOrCollegeName(stripped)) return '';
   const letters = (stripped.match(/[A-Za-z]/g) || []).length;
   const digits = (stripped.match(/\d/g) || []).length;
   if (letters < 2 || digits > 1) return '';
@@ -344,20 +381,29 @@ function extractMatricRegistrationNo(text: string): string {
 }
 
 /**
- * Cleans an extracted uppercase person/school name from OCR noise
+ * Cleans an extracted uppercase person name from OCR noise
  */
 function cleanOcrNameLine(line: string): string {
-  let s = line;
-  const colonIdx = s.indexOf(':');
-  if (colonIdx !== -1 && colonIdx < 45) {
-    const after = s.slice(colonIdx + 1).trim();
-    if (after) s = after;
-  }
+  let s = stripLeadingLabelDecor(line);
   s = s
     .replace(/[\u0900-\u097F]+/g, ' ')
     .replace(/^[^A-Za-z]+/, '')
     .replace(/[^A-Za-z\s.,'()-]+$/g, '')
     .replace(/\b[0-9]+\??\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s.toUpperCase();
+}
+
+/**
+ * Cleans a school/college name line while preserving leading School Code ("31337 - ") and "+2" / "10+2" markers.
+ */
+function cleanOcrSchoolLine(line: string): string {
+  let s = stripLeadingLabelDecor(line);
+  s = s
+    .replace(/[\u0900-\u097F]+/g, ' ')
+    .replace(/^[^A-Za-z0-9+]+/, '')
+    .replace(/[^A-Za-z0-9+\s.,'()&/-]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
   return s.toUpperCase();
@@ -375,7 +421,12 @@ export function parseMatricTextItems(
   serialNo: number
 ): AdmitCardRecord {
   const fullPageStr = items.map((i) => i.str).join(' ');
-  if (/INTERMEDIATE\s+ANNUAL\s+EXAMINATION|INTERMEDIATE\s+SENT-?UP|INTERMEDIATE\s+\(\+2\)/i.test(fullPageStr)) {
+  if (
+    /INTERMEDIATE\s+(?:ANNUAL\s+|SENT[\s-]+UP\s+|COMPARTMENTAL\s+|SPECIAL\s+)?EXAM(?:INATION)?|INTERMEDIATE\s+\(\+2\)|COLLEGE\s*\/?\s*\+?\s*2\s*SCHOOL/i.test(
+      fullPageStr
+    ) ||
+    (/\b22[4-9]\d{10}\b/.test(fullPageStr) && /\b(SCIENCE|COMMERCE|ARTS)\b/i.test(fullPageStr))
+  ) {
     return parseInterTextItems(items, pageNumber, fileName, serialNo);
   }
 
@@ -411,47 +462,65 @@ export function parseMatricTextItems(
     }
   }
 
-  // 2. School Code & School Name (supports 2-line wrapped school names!)
+  // 2. School Code & School Name (supports 2-line wrapped school names and +2 prefixes)
   let schoolCode = '';
   let schoolName = '';
   let schoolEndIdx = -1;
 
   const schoolLabelRe =
-    /(?:name\s*of\s*(?:the\s*)?school|school\s*(?:code\s*&?\s*)?name|विद्यालय\s*का\s*नाम)/i;
+    /(?:college\s*\/?\s*\+?\s*2\s*school(?:\s*name)?|school\s*\/?\s*\+?\s*2?\s*college(?:\s*name)?|name\s*of\s*(?:the\s*)?(?:school|college|institution)|school\s*(?:code\s*(?:&|and)?\s*)?name|institution\s*name|विद्यालय\s*का\s*नाम)/i;
   let schoolIdx = findLineIndex(schoolLabelRe);
   let schoolRaw = '';
   if (schoolIdx !== -1) {
-    schoolRaw = extractLabeledValue(lines[schoolIdx].text, schoolLabelRe);
+    schoolRaw = cleanOcrSchoolLine(extractLabeledValue(lines[schoolIdx].text, schoolLabelRe));
+    if (
+      !schoolRaw &&
+      schoolIdx + 1 < lines.length &&
+      !KNOWN_ANY_FIELD_LABEL_RE.test(lines[schoolIdx + 1].text) &&
+      !HEADER_OR_FOOTER_NOISE_RE.test(lines[schoolIdx + 1].text)
+    ) {
+      schoolRaw = cleanOcrSchoolLine(lines[schoolIdx + 1].text);
+      schoolEndIdx = schoolIdx + 1;
+    }
   } else {
-    // Pattern anchor: "51803 - HIGH SECONDARY SCHOOL BERUA"
+    // Pattern anchor: "51803 - HIGH SECONDARY SCHOOL BERUA" or "51803 - +2 HIGH SCHOOL BERUA" or unlabeled school line
     for (let i = Math.max(0, bsebIdx); i < lines.length; i++) {
-      if (/^\d{4,6}\s*[-–:]\s*[A-Za-z]/.test(lines[i].text) || /\b\d{4,6}\s*[-–:]\s*[A-Za-z]{3,}/.test(lines[i].text)) {
-        // Avoid matching Registration No like 51803-00004-26
-        if (!extractMatricRegistrationNo(lines[i].text)) {
-          schoolIdx = i;
-          schoolRaw = lines[i].text;
-          break;
-        }
+      if (i === bsebIdx) continue;
+      if (
+        !HEADER_OR_FOOTER_NOISE_RE.test(lines[i].text) &&
+        !extractMatricRegistrationNo(lines[i].text) &&
+        (/\b\d{4,6}\s*[-–:]\s*(?:\+?\s*2|10\s*\+\s*2|[A-Za-z]{2,})/i.test(lines[i].text) ||
+          looksLikeSchoolOrCollegeName(lines[i].text))
+      ) {
+        schoolIdx = i;
+        schoolRaw = cleanOcrSchoolLine(lines[i].text);
+        break;
       }
     }
   }
 
   if (schoolIdx !== -1) {
-    schoolEndIdx = schoolIdx;
+    if (schoolEndIdx === -1) schoolEndIdx = schoolIdx;
     // Check if the immediately following line is a continuation of a wrapped 2-line school name
-    // (only when label-based parsing confirms the next line has NO new field label and looks like part of school address)
-    if (schoolIdx + 1 < lines.length) {
-      const nextLineText = lines[schoolIdx + 1].text;
-      const hasStudentLabelAnywhere = findLineIndex(/student['’]?s?\s*name|candidate['’]?s?\s*name|परीक्षार्थी\s*का\s*नाम/i) !== -1;
+    const nextCheckIdx = schoolEndIdx + 1;
+    if (nextCheckIdx < lines.length) {
+      const nextLineText = lines[nextCheckIdx].text;
+      const hasStudentLabelAnywhere =
+        findLineIndex(
+          /(?:(?:name\s*of\s*(?:the\s*)?(?:student|candidate|examinee))|(?:student|candidate|examinee|pupil)['’]?s?\s*name|परीक्षार्थी\s*(?:\/?\s*छात्र)?\s*का\s*नाम|छात्र\s*(?:\/?\s*छात्रा)?\s*का\s*नाम|छात्रा\s*का\s*नाम)/i
+        ) !== -1;
       if (
-        hasStudentLabelAnywhere &&
         !KNOWN_ANY_FIELD_LABEL_RE.test(nextLineText) &&
         !HEADER_OR_FOOTER_NOISE_RE.test(nextLineText) &&
         !extractAadhaarPattern(nextLineText, bsebUniqueId) &&
-        !extractDobPattern(nextLineText)
+        !extractDobPattern(nextLineText) &&
+        (hasStudentLabelAnywhere || looksLikeSchoolContinuationLine(nextLineText))
       ) {
-        schoolRaw = `${schoolRaw} ${stripLeadingLabelDecor(nextLineText)}`.trim();
-        schoolEndIdx = schoolIdx + 1;
+        const contPart = cleanOcrSchoolLine(nextLineText);
+        if (contPart) {
+          schoolRaw = `${schoolRaw} ${contPart}`.trim();
+          schoolEndIdx = nextCheckIdx;
+        }
       }
     }
 
@@ -513,22 +582,46 @@ export function parseMatricTextItems(
   let motherName = '';
   let fatherName = '';
 
-  const studentLabelRe = /(?:student['’]?s?\s*name|candidate['’]?s?\s*name|परीक्षार्थी\s*का\s*नाम|छात्र\s*का\s*नाम)/i;
-  const motherLabelRe = /(?:mother['’]?s?\s*name|माता\s*का\s*नाम)/i;
-  const fatherLabelRe = /(?:father['’]?s?\s*name|पिता\s*का\s*नाम)/i;
+  const studentLabelRe =
+    /(?:(?:name\s*of\s*(?:the\s*)?(?:student|candidate|examinee))|(?:student|candidate|examinee|pupil)['’]?s?\s*name|परीक्षार्थी\s*(?:\/?\s*छात्र)?\s*का\s*नाम|छात्र\s*(?:\/?\s*छात्रा)?\s*का\s*नाम|छात्रा\s*का\s*नाम)/i;
+  const motherLabelRe = /(?:(?:name\s*of\s*(?:the\s*)?mother)|mother['’]?s?\s*name|माता\s*का\s*नाम|माँ\s*का\s*नाम)/i;
+  const fatherLabelRe = /(?:(?:name\s*of\s*(?:the\s*)?father)|father['’]?s?\s*name|पिता\s*का\s*नाम)/i;
+
+  const consumedLineIndices = new Set<number>();
+  if (bsebIdx !== -1) consumedLineIndices.add(bsebIdx);
+  if (schoolIdx !== -1) {
+    for (let i = schoolIdx; i <= schoolEndIdx; i++) consumedLineIndices.add(i);
+  }
+
+  const extractLabeledOrNextLinePerson = (labelIdx: number, labelRe: RegExp): string => {
+    if (labelIdx === -1) return '';
+    const sameLineVal = cleanPersonNameValue(extractLabeledValue(lines[labelIdx].text, labelRe));
+    if (sameLineVal) {
+      consumedLineIndices.add(labelIdx);
+      return sameLineVal;
+    }
+    if (
+      labelIdx + 1 < lines.length &&
+      !consumedLineIndices.has(labelIdx + 1) &&
+      !KNOWN_ANY_FIELD_LABEL_RE.test(lines[labelIdx + 1].text) &&
+      !HEADER_OR_FOOTER_NOISE_RE.test(lines[labelIdx + 1].text)
+    ) {
+      const nextVal = cleanPersonNameValue(lines[labelIdx + 1].text);
+      if (nextVal) {
+        consumedLineIndices.add(labelIdx);
+        consumedLineIndices.add(labelIdx + 1);
+        return nextVal;
+      }
+    }
+    return '';
+  };
 
   const stuLabelIdx = findLineIndex(studentLabelRe);
-  if (stuLabelIdx !== -1) {
-    studentName = cleanPersonNameValue(extractLabeledValue(lines[stuLabelIdx].text, studentLabelRe));
-  }
+  studentName = extractLabeledOrNextLinePerson(stuLabelIdx, studentLabelRe);
   const momLabelIdx = findLineIndex(motherLabelRe);
-  if (momLabelIdx !== -1) {
-    motherName = cleanPersonNameValue(extractLabeledValue(lines[momLabelIdx].text, motherLabelRe));
-  }
+  motherName = extractLabeledOrNextLinePerson(momLabelIdx, motherLabelRe);
   const dadLabelIdx = findLineIndex(fatherLabelRe);
-  if (dadLabelIdx !== -1) {
-    fatherName = cleanPersonNameValue(extractLabeledValue(lines[dadLabelIdx].text, fatherLabelRe));
-  }
+  fatherName = extractLabeledOrNextLinePerson(dadLabelIdx, fatherLabelRe);
 
   // Tier B: Pattern-Anchored Bottom-Up Fallback (when labels are missing or encoded in unreadable Hindi font)
   if (!studentName || !motherName || !fatherName) {
@@ -541,13 +634,29 @@ export function parseMatricTextItems(
 
     const candidateLines: { idx: number; name: string }[] = [];
     for (let i = topBound; i < bottomBound; i++) {
+      if (consumedLineIndices.has(i)) continue;
       // Only take items from the main student value area (avoid photo/signature text far right if any)
       const leftHalfText = lines[i].items
         .filter((it) => it.x < 460)
         .map((it) => it.str)
         .join(' ')
         .trim();
-      const cleanedName = cleanPersonNameValue(leftHalfText || lines[i].text);
+      const rawCandidate = leftHalfText || lines[i].text;
+      if (looksLikeSchoolOrCollegeName(rawCandidate)) {
+        const schVal = cleanOcrSchoolLine(rawCandidate);
+        if (schVal && !schoolName) {
+          schoolName = schVal;
+        }
+        continue;
+      }
+      if (looksLikeSchoolContinuationLine(rawCandidate)) {
+        const contVal = cleanOcrSchoolLine(rawCandidate);
+        if (contVal && schoolName && !schoolName.toUpperCase().includes(contVal)) {
+          schoolName = `${schoolName} ${contVal}`.trim();
+        }
+        continue;
+      }
+      const cleanedName = cleanPersonNameValue(rawCandidate);
       if (cleanedName) {
         candidateLines.push({ idx: i, name: cleanedName });
       }
@@ -572,10 +681,18 @@ export function parseMatricTextItems(
         }
       }
     } else if (candidateLines.length === 2) {
-      if (!studentName) studentName = candidateLines[0].name;
-      if (!motherName) motherName = candidateLines[1].name;
+      if (!studentName && !motherName) {
+        studentName = candidateLines[0].name;
+        motherName = candidateLines[1].name;
+      } else if (!studentName) {
+        studentName = candidateLines[0].name;
+      } else if (!motherName) {
+        motherName = candidateLines[0].name;
+      }
     } else if (candidateLines.length === 1) {
       if (!studentName) studentName = candidateLines[0].name;
+      else if (!motherName) motherName = candidateLines[0].name;
+      else if (!fatherName) fatherName = candidateLines[0].name;
     }
   }
 
@@ -983,7 +1100,7 @@ export function parseInterOcrZones(
   const RIGHT_COL_STOP_RE =
     /(divyang|differently\s*abled|दिव्यांग|student\s*category|कोटि|roll\s*(?:no|number)|रौल\s*नम्बर|gender|लिंग|faculty|संकाय)/i;
 
-  // 1. Find BSEB Unique ID (13 digits starting with 22 or 12)
+  // 1. Find BSEB Unique ID (13 digits starting with 22 or 12, even if OCR inserted spaces)
   let bsebUniqueId = '';
   let bsebLineIdx = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -992,6 +1109,15 @@ export function parseInterOcrZones(
       bsebUniqueId = m[1];
       bsebLineIdx = i;
       break;
+    }
+    const spacedMatch = lines[i].match(/\b([12]\d{2,6})\s+(\d{4,10})\b/);
+    if (spacedMatch) {
+      const joined = `${spacedMatch[1]}${spacedMatch[2]}`;
+      if (joined.length === 13) {
+        bsebUniqueId = joined;
+        bsebLineIdx = i;
+        break;
+      }
     }
   }
 
@@ -1025,15 +1151,17 @@ export function parseInterOcrZones(
     }
   }
 
-  // 4. Registration / Listing No (e.g., R-313370010-25) & Student Category (REGULAR / EX / COMPARTMENTAL)
+  // 4. Registration / Listing No (e.g., R-313370010-25, R-23306-0027-25, 23306-00027-25) & Student Category
   let registrationNo = '';
   let regLineIdx = -1;
   let studentCategory = 'REGULAR';
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const regMatch = line.match(/\b(R-\d{7,10}-\d{2})\b/i);
+    const regMatch =
+      line.match(/\b([RP]\s*-\s*\d{5,10}(?:\s*-\s*\d{2,5})+)\b/i) ||
+      line.match(/\b(\d{5}\s*-\s*\d{5}\s*-\s*\d{2})\b/);
     if (regMatch) {
-      registrationNo = regMatch[1].toUpperCase();
+      registrationNo = regMatch[1].replace(/\s+/g, '').toUpperCase();
       regLineIdx = i;
     }
     const catMatch = line.match(/\b(REGULAR|COMPARTMENTAL|IMPROVEMENT|PRIVATE|EX)\b/i);
@@ -1049,30 +1177,77 @@ export function parseInterOcrZones(
   let motherName = '';
   let fatherName = '';
 
-  const schoolLabelRe = /(?:college\s*\/?\s*\+?\s*2\s*school\s*name|school\s*\/?\s*college\s*name|name\s*of\s*(?:the\s*)?(?:college|school)|महाविद्यालय\s*\/?\s*\+?2\s*विद्यालय\s*का\s*नाम|विद्यालय\s*का\s*नाम)/i;
-  const studentLabelRe = /(?:student['’]?s?\s*name|candidate['’]?s?\s*name|परीक्षार्थी\s*का\s*नाम|छात्र\s*का\s*नाम)/i;
-  const motherLabelRe = /(?:mother['’]?s?\s*name|माता\s*का\s*नाम)/i;
-  const fatherLabelRe = /(?:father['’]?s?\s*name|पिता\s*का\s*नाम)/i;
+  const schoolLabelRe =
+    /(?:college\s*\/?\s*\+?\s*2\s*school(?:\s*name)?|\+?\s*2\s*school\s*\/?\s*college(?:\s*name)?|school\s*\/?\s*\+?\s*2?\s*college(?:\s*name)?|name\s*of\s*(?:the\s*)?(?:college\s*\/?\s*\+?\s*2\s*school|school\s*\/?\s*college|college|school|institution)|school\s*(?:code\s*(?:&|and)?\s*)?name|institution\s*name|महाविद्यालय\s*\/?\s*\+?2\s*विद्यालय\s*का\s*नाम|विद्यालय\s*का\s*नाम)/i;
+  const studentLabelRe =
+    /(?:(?:name\s*of\s*(?:the\s*)?(?:student|candidate|examinee))|(?:student|candidate|examinee|pupil)['’]?s?\s*name|परीक्षार्थी\s*(?:\/?\s*छात्र)?\s*का\s*नाम|छात्र\s*(?:\/?\s*छात्रा)?\s*का\s*नाम|छात्रा\s*का\s*नाम)/i;
+  const motherLabelRe = /(?:(?:name\s*of\s*(?:the\s*)?mother)|mother['’]?s?\s*name|माता\s*का\s*नाम|माँ\s*का\s*नाम)/i;
+  const fatherLabelRe = /(?:(?:name\s*of\s*(?:the\s*)?father)|father['’]?s?\s*name|पिता\s*का\s*नाम)/i;
 
   let schoolLabelIdx = -1;
   let studentLabelIdx = -1;
+  const consumedIndices = new Set<number>();
+  if (bsebLineIdx !== -1) consumedIndices.add(bsebLineIdx);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (schoolLabelIdx === -1 && schoolLabelRe.test(line)) {
       schoolLabelIdx = i;
+      consumedIndices.add(i);
       const val = extractLabeledValue(line, schoolLabelRe);
-      if (val) schoolName = cleanOcrNameLine(val);
+      if (val) {
+        schoolName = cleanOcrSchoolLine(val);
+      } else if (
+        i + 1 < lines.length &&
+        !KNOWN_ANY_FIELD_LABEL_RE.test(lines[i + 1]) &&
+        !HEADER_OR_FOOTER_NOISE_RE.test(lines[i + 1])
+      ) {
+        const nextSchool = cleanOcrSchoolLine(lines[i + 1]);
+        if (nextSchool) {
+          schoolName = nextSchool;
+          consumedIndices.add(i + 1);
+        }
+      }
     } else if (!studentName && studentLabelRe.test(line)) {
       studentLabelIdx = i;
+      consumedIndices.add(i);
       const val = extractLabeledValue(line, studentLabelRe, RIGHT_COL_STOP_RE);
       studentName = cleanPersonNameValue(val);
+      if (
+        !studentName &&
+        i + 1 < lines.length &&
+        !KNOWN_ANY_FIELD_LABEL_RE.test(lines[i + 1]) &&
+        !HEADER_OR_FOOTER_NOISE_RE.test(lines[i + 1])
+      ) {
+        studentName = cleanPersonNameValue(lines[i + 1]);
+        if (studentName) consumedIndices.add(i + 1);
+      }
     } else if (!motherName && motherLabelRe.test(line)) {
+      consumedIndices.add(i);
       const val = extractLabeledValue(line, motherLabelRe, RIGHT_COL_STOP_RE);
       motherName = cleanPersonNameValue(val);
+      if (
+        !motherName &&
+        i + 1 < lines.length &&
+        !KNOWN_ANY_FIELD_LABEL_RE.test(lines[i + 1]) &&
+        !HEADER_OR_FOOTER_NOISE_RE.test(lines[i + 1])
+      ) {
+        motherName = cleanPersonNameValue(lines[i + 1]);
+        if (motherName) consumedIndices.add(i + 1);
+      }
     } else if (!fatherName && fatherLabelRe.test(line)) {
+      consumedIndices.add(i);
       const val = extractLabeledValue(line, fatherLabelRe, RIGHT_COL_STOP_RE);
       fatherName = cleanPersonNameValue(val);
+      if (
+        !fatherName &&
+        i + 1 < lines.length &&
+        !KNOWN_ANY_FIELD_LABEL_RE.test(lines[i + 1]) &&
+        !HEADER_OR_FOOTER_NOISE_RE.test(lines[i + 1])
+      ) {
+        fatherName = cleanPersonNameValue(lines[i + 1]);
+        if (fatherName) consumedIndices.add(i + 1);
+      }
     }
   }
 
@@ -1080,66 +1255,172 @@ export function parseInterOcrZones(
   if (schoolLabelIdx !== -1 && studentLabelIdx > schoolLabelIdx + 1) {
     const wrappedParts: string[] = [];
     for (let i = schoolLabelIdx + 1; i < studentLabelIdx; i++) {
-      if (!KNOWN_ANY_FIELD_LABEL_RE.test(lines[i]) && !HEADER_OR_FOOTER_NOISE_RE.test(lines[i])) {
-        const part = cleanOcrNameLine(lines[i]);
-        if (part) wrappedParts.push(part);
+      if (
+        !consumedIndices.has(i) &&
+        !KNOWN_ANY_FIELD_LABEL_RE.test(lines[i]) &&
+        !HEADER_OR_FOOTER_NOISE_RE.test(lines[i])
+      ) {
+        const part = cleanOcrSchoolLine(lines[i]);
+        if (part) {
+          wrappedParts.push(part);
+          consumedIndices.add(i);
+        }
       }
     }
     if (wrappedParts.length > 0) {
       schoolName = `${schoolName} ${wrappedParts.join(' ')}`.trim();
     }
+  } else if (
+    schoolLabelIdx !== -1 &&
+    schoolLabelIdx + 1 < lines.length &&
+    !consumedIndices.has(schoolLabelIdx + 1) &&
+    looksLikeSchoolContinuationLine(lines[schoolLabelIdx + 1])
+  ) {
+    const part = cleanOcrSchoolLine(lines[schoolLabelIdx + 1]);
+    if (part && !schoolName.toUpperCase().includes(part)) {
+      schoolName = `${schoolName} ${part}`.trim();
+      consumedIndices.add(schoolLabelIdx + 1);
+    }
   }
 
-  // Tier B: Bottom-Up Positional Extraction between BSEB Unique ID and Marital Status / Aadhaar / Registration
-  // Bottom-up anchoring ensures that if College/+2 School Name wraps onto 2+ lines, the extra line stays
-  // in schoolName instead of shifting Student Name -> Mother Name -> Father Name!
-  if ((!studentName || !motherName || !fatherName) && bsebLineIdx !== -1) {
+  // Tier B: School-Aware + Bottom-Up Positional Extraction between BSEB Unique ID and Marital Status / Aadhaar / Registration
+  // Checking raw lines for school code prefixes and institutional keywords BEFORE stripping leading digits
+  // guarantees a 1-line or 2-line School Name is NEVER pushed into Student Name!
+  if (!studentName || !motherName || !fatherName || !schoolName) {
+    const startIdx = bsebLineIdx !== -1 ? bsebLineIdx + 1 : 0;
     const bottomAnchorCandidates = [maritalLineIdx, aadhaarLineIdx, regLineIdx].filter(
-      (idx) => idx > bsebLineIdx
+      (idx) => idx >= startIdx
     );
     const endIdx =
       bottomAnchorCandidates.length > 0
         ? Math.min(...bottomAnchorCandidates)
-        : Math.min(lines.length, bsebLineIdx + 7);
+        : Math.min(lines.length, startIdx + 7);
 
-    const middleLines = lines
-      .slice(bsebLineIdx + 1, endIdx)
-      .filter((l) => !HEADER_OR_FOOTER_NOISE_RE.test(l) && !KNOWN_ANY_FIELD_LABEL_RE.test(l))
-      .map(cleanOcrNameLine)
-      .filter((l) => {
-        if (!l || l.length < 2) return false;
-        if (isNonNamePattern(l)) return false;
-        const letters = (l.match(/[A-Za-z]/g) || []).length;
-        return letters >= 2;
-      });
+    const middleEntries: {
+      raw: string;
+      schoolText: string;
+      personText: string;
+      isSchool: boolean;
+      isSchoolCont: boolean;
+    }[] = [];
 
-    if (middleLines.length >= 4) {
-      const len = middleLines.length;
-      if (!fatherName) fatherName = middleLines[len - 1];
-      if (!motherName) motherName = middleLines[len - 2];
-      if (!studentName) studentName = middleLines[len - 3];
-      if (!schoolName) schoolName = middleLines.slice(0, len - 3).join(' ');
-    } else if (middleLines.length === 3) {
-      // Ambiguous 3 lines: if first line looks like a school/college name, assign school+student+mother;
-      // otherwise assign student+mother+father
-      const looksLikeSchool = /(SCHOOL|VIDYALAYA|COLLEGE|MAHAVIDYALAYA|HIGH\s+SEC|UCHCH|\+2|INTER|ACADEMY|H\.?\s*S\.?)/i.test(
-        middleLines[0]
-      );
-      if (looksLikeSchool) {
-        if (!schoolName) schoolName = middleLines[0];
-        if (!studentName) studentName = middleLines[1];
-        if (!motherName) motherName = middleLines[2];
-      } else {
-        if (!studentName) studentName = middleLines[0];
-        if (!motherName) motherName = middleLines[1];
-        if (!fatherName) fatherName = middleLines[2];
+    for (let i = startIdx; i < endIdx; i++) {
+      if (consumedIndices.has(i)) continue;
+      const raw = lines[i];
+      if (HEADER_OR_FOOTER_NOISE_RE.test(raw) || KNOWN_ANY_FIELD_LABEL_RE.test(raw)) continue;
+      if (isNonNamePattern(stripLeadingLabelDecor(raw)) && !looksLikeSchoolOrCollegeName(raw)) continue;
+
+      const isSchool = looksLikeSchoolOrCollegeName(raw);
+      const isSchoolCont = looksLikeSchoolContinuationLine(raw);
+      const schoolText = cleanOcrSchoolLine(raw);
+      const personText = isSchool || isSchoolCont ? '' : cleanOcrNameLine(raw);
+
+      if (isSchool || isSchoolCont) {
+        if (schoolText) {
+          middleEntries.push({ raw, schoolText, personText: '', isSchool, isSchoolCont });
+        }
+        continue;
       }
-    } else if (middleLines.length === 2) {
-      if (!schoolName) schoolName = middleLines[0];
-      if (!studentName) studentName = middleLines[1];
-    } else if (middleLines.length === 1) {
-      if (!studentName) studentName = middleLines[0];
+
+      if (!personText || personText.length < 2 || isNonNamePattern(personText)) continue;
+      const letters = (personText.match(/[A-Za-z]/g) || []).length;
+      if (letters < 2) continue;
+
+      middleEntries.push({ raw, schoolText, personText, isSchool: false, isSchoolCont: false });
     }
+
+    // Peel off leading school lines (and any wrapped school/address continuation line right after them)
+    const detectedSchoolParts: string[] = [];
+    let personStart = 0;
+    while (personStart < middleEntries.length) {
+      const entry = middleEntries[personStart];
+      if (entry.isSchool || (personStart > 0 && entry.isSchoolCont)) {
+        detectedSchoolParts.push(entry.schoolText);
+        personStart++;
+      } else {
+        break;
+      }
+    }
+
+    if (detectedSchoolParts.length > 0 && !schoolName) {
+      schoolName = detectedSchoolParts.join(' ').trim();
+    }
+
+    const personEntries = middleEntries
+      .slice(personStart)
+      .filter((entry) => !entry.isSchool && !entry.isSchoolCont && entry.personText.length >= 2);
+
+    if (personEntries.length >= 4) {
+      const len = personEntries.length;
+      if (!fatherName) fatherName = personEntries[len - 1].personText;
+      if (!motherName) motherName = personEntries[len - 2].personText;
+      if (!studentName) studentName = personEntries[len - 3].personText;
+      const extraSchoolSuffix = personEntries
+        .slice(0, len - 3)
+        .map((e) => e.schoolText)
+        .join(' ')
+        .trim();
+      if (extraSchoolSuffix) {
+        if (!schoolName) {
+          schoolName = extraSchoolSuffix;
+        } else if (!schoolName.toUpperCase().includes(extraSchoolSuffix)) {
+          schoolName = `${schoolName} ${extraSchoolSuffix}`.trim();
+        }
+      }
+    } else if (personEntries.length === 3) {
+      if (schoolName) {
+        // School name was already safely separated! Remaining 3 lines are Student, Mother, Father.
+        if (!studentName) studentName = personEntries[0].personText;
+        if (!motherName) motherName = personEntries[1].personText;
+        if (!fatherName) fatherName = personEntries[2].personText;
+      } else {
+        // Fallback when school had zero school keywords/code prefix
+        const firstLooksLikeSchool =
+          personEntries[0].isSchool || personEntries[0].isSchoolCont;
+        if (firstLooksLikeSchool) {
+          schoolName = personEntries[0].schoolText;
+          if (!studentName) studentName = personEntries[1].personText;
+          if (!motherName) motherName = personEntries[2].personText;
+        } else {
+          if (!studentName) studentName = personEntries[0].personText;
+          if (!motherName) motherName = personEntries[1].personText;
+          if (!fatherName) fatherName = personEntries[2].personText;
+        }
+      }
+    } else if (personEntries.length === 2) {
+      if (schoolName) {
+        if (!studentName && !motherName) {
+          studentName = personEntries[0].personText;
+          motherName = personEntries[1].personText;
+        } else if (!studentName) {
+          studentName = personEntries[0].personText;
+        } else if (!motherName) {
+          motherName = personEntries[0].personText;
+        }
+      } else {
+        schoolName = personEntries[0].schoolText;
+        if (!studentName) studentName = personEntries[1].personText;
+      }
+    } else if (personEntries.length === 1) {
+      if (schoolName) {
+        if (!studentName) studentName = personEntries[0].personText;
+        else if (!motherName) motherName = personEntries[0].personText;
+        else if (!fatherName) fatherName = personEntries[0].personText;
+      } else {
+        // Ambiguous single unlabeled line when schoolName wasn't found yet — only assign studentName if clearly not a school
+        if (!personEntries[0].isSchool && !personEntries[0].isSchoolCont) {
+          if (!studentName) studentName = personEntries[0].personText;
+        } else {
+          schoolName = personEntries[0].schoolText;
+        }
+      }
+    }
+  }
+
+  // Final safeguard: never allow a school/college name in studentName/motherName/fatherName
+  if (studentName && looksLikeSchoolOrCollegeName(studentName)) {
+    if (!schoolName) schoolName = studentName;
+    studentName = '';
   }
 
   // 6. Roll Code (5 digits, e.g., 31337), Roll Number, Exam Centre, & Gender
@@ -1154,7 +1435,7 @@ export function parseInterOcrZones(
   }
 
   if (!rollCode && registrationNo) {
-    const rcFromReg = registrationNo.match(/^R-(\d{5})/);
+    const rcFromReg = registrationNo.match(/^(?:[RP]-)?(\d{5})/);
     if (rcFromReg) rollCode = rcFromReg[1];
   }
 

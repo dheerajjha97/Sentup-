@@ -364,3 +364,135 @@ test('parseMatricTextItems auto-routes text-layer Intermediate (+2) PDF with lab
   assert.equal(record.compulsorySubject3, '119 - Biology');
   assert.equal(record.additionalSubject, '121 - Mathematics');
 });
+
+test('parseInterOcrZones never puts +2 or coded school name (e.g. 31337 - +2 U.M.S. BERUA) into studentName even when Father/Unmarried lines are missing', () => {
+  const clippedOcrText = `
+2252233370048
+31337 - +2 U.M.S. BERUA
+RANI KUMARI
+RITA DEVI
+726957189054 NO
+R-313370048-25 REGULAR
+`;
+
+  const record = parseInterOcrZones(
+    {
+      topFieldsText: clippedOcrText,
+      facultyText: 'FACULTY: ARTS',
+    },
+    1,
+    'Clipped_UMS.pdf',
+    1
+  );
+
+  assert.equal(record.schoolCode, '31337');
+  assert.equal(record.schoolName, '31337 - +2 U.M.S. BERUA');
+  assert.equal(record.studentName, 'RANI KUMARI');
+  assert.equal(record.motherName, 'RITA DEVI');
+});
+
+test('parseInterOcrZones separates wrapped 2-line school name when Student label is on separate line or Mother/Father are labeled', () => {
+  const splitLabelText = `
+2251233370019
+College/+2 School Name
+31337 - +2 HIGH SCHOOL BERUA,
+GAAYGHAT, MUZAFFARPUR
+Name of Candidate
+ROHIT KUMAR
+Mother's Name : SUNITA DEVI
+Father's Name : MAHESH SAH
+Unmarried
+123456789012 NO
+`;
+
+  const record = parseInterOcrZones(
+    {
+      topFieldsText: splitLabelText,
+      facultyText: 'FACULTY: SCIENCE',
+    },
+    1,
+    'SplitLabel_Inter.pdf',
+    1
+  );
+
+  assert.equal(record.schoolName, '31337 - +2 HIGH SCHOOL BERUA, GAAYGHAT, MUZAFFARPUR');
+  assert.equal(record.studentName, 'ROHIT KUMAR');
+  assert.equal(record.motherName, 'SUNITA DEVI');
+  assert.equal(record.fatherName, 'MAHESH SAH');
+});
+
+test('parseMatricTextItems never puts 51803 - +2 HIGH SCHOOL into studentName even without Aadhaar/Father line', () => {
+  const matricPlusTwoItems: PdfTextItem[] = [
+    { str: 'BIHAR SCHOOL EXAMINATION BOARD', x: 190, y: 780 },
+    { str: 'ANNUAL SECONDARY EXAMINATION, 2027', x: 185, y: 764 },
+    { str: '1261518030099', x: 164, y: 710 },
+    { str: '51803 - +2 HIGH SCHOOL BERUA', x: 164, y: 690 },
+    { str: 'SUJIT KUMAR', x: 164, y: 672 },
+    { str: 'KAVITA DEVI', x: 164, y: 656 },
+    { str: '10/04/2011', x: 164, y: 620 },
+    { str: 'MALE', x: 164, y: 604 },
+    { str: '51803-00099-26', x: 164, y: 580 },
+  ];
+
+  const record = parseMatricTextItems(matricPlusTwoItems, 1, 'Matric_PlusTwo.pdf', 1);
+  assert.equal(record.schoolCode, '51803');
+  assert.equal(record.schoolName, '51803 - +2 HIGH SCHOOL BERUA');
+  assert.equal(record.studentName, 'SUJIT KUMAR');
+  assert.equal(record.motherName, 'KAVITA DEVI');
+});
+
+test('parseMatricTextItems reads next-line values when labels and values are vertically offset > 4.5px', () => {
+  const offsetItems: PdfTextItem[] = [
+    { str: 'BIHAR SCHOOL EXAMINATION BOARD', x: 190, y: 780 },
+    { str: 'ANNUAL SECONDARY EXAMINATION, 2027', x: 185, y: 764 },
+    { str: 'BSEB Unique Id', x: 40, y: 710 },
+    { str: '1262518030111', x: 170, y: 704 },
+    { str: 'Name of School', x: 40, y: 688 },
+    { str: '51803 - HIGH SCHOOL BERUA', x: 170, y: 682 },
+    { str: 'Name of Student', x: 40, y: 666 },
+    { str: 'PRIYA KUMARI', x: 170, y: 660 },
+    { str: "Mother's Name", x: 40, y: 644 },
+    { str: 'REENA DEVI', x: 170, y: 638 },
+    { str: "Father's Name", x: 40, y: 622 },
+    { str: 'VINOD THAKUR', x: 170, y: 616 },
+    { str: '05/02/2011', x: 170, y: 590 },
+  ];
+
+  const record = parseMatricTextItems(offsetItems, 1, 'Matric_Offset.pdf', 1);
+  assert.equal(record.schoolCode, '51803');
+  assert.equal(record.schoolName, '51803 - HIGH SCHOOL BERUA');
+  assert.equal(record.studentName, 'PRIYA KUMARI');
+  assert.equal(record.motherName, 'REENA DEVI');
+  assert.equal(record.fatherName, 'VINOD THAKUR');
+});
+
+test('parseInterOcrZones isolates UCHCH MADHYMIK VIDAYALAYA school name from studentName and parses hyphenated registration numbers', () => {
+  const screenshotLikeText = `
+2251233060027
+UCHCH MADHYMIK VIDAYALAYA PANCHOBH
+AASHISH KUMAR
+SUNITA DEVI
+RAMU YADAV
+Unmarried
+R-23306-0027-25 REGULAR
+`;
+
+  const record = parseInterOcrZones(
+    {
+      topFieldsText: screenshotLikeText,
+      facultyText: 'FACULTY: ARTS',
+    },
+    1,
+    'Inter_New_23306.pdf',
+    1
+  );
+
+  assert.equal(record.schoolCode, '23306');
+  assert.equal(record.schoolName, '23306 - UCHCH MADHYMIK VIDAYALAYA PANCHOBH');
+  assert.equal(record.studentName, 'AASHISH KUMAR');
+  assert.equal(record.motherName, 'SUNITA DEVI');
+  assert.equal(record.fatherName, 'RAMU YADAV');
+  assert.equal(record.registrationNo, 'R-23306-0027-25');
+});
+
+

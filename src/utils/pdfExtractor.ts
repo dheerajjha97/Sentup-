@@ -162,6 +162,39 @@ async function extractFromImageFile(file: File, serialNo: number): Promise<Admit
   return extractFromRenderedCanvas(canvas, canvas.width, canvas.height, 1, file.name, serialNo);
 }
 
+async function runOcrForPayload(payload: OcrZonesPayload): Promise<InterOcrZonesInput> {
+  const isBrowserOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+
+  if (isBrowserOnline && serverOcrAvailable !== false) {
+    try {
+      const response = await fetch('/api/ocr-zones', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (response.ok && contentType.includes('application/json')) {
+        const data = (await response.json()) as Partial<InterOcrZonesInput>;
+        if (typeof data?.topFieldsText === 'string') {
+          serverOcrAvailable = true;
+          return data as InterOcrZonesInput;
+        } else {
+          serverOcrAvailable = false;
+        }
+      } else {
+        // Static hosts like Vercel return 404/405 or HTML rewrite for /api/ocr-zones
+        serverOcrAvailable = false;
+      }
+    } catch {
+      // Network error or backend unreachable — seamlessly switch to client-side Tesseract OCR
+      serverOcrAvailable = false;
+    }
+  }
+
+  return runBrowserOcrZones(payload);
+}
+
 async function extractFromRenderedCanvas(
   canvas: HTMLCanvasElement,
   effW: number,
@@ -171,7 +204,7 @@ async function extractFromRenderedCanvas(
   serialNo: number
 ): Promise<AdmitCardRecord> {
   // Crop the 8 normalized zones relative to (effW, effH) matching the 2640 x 3152 layout
-  const topFieldsImg = cropCanvasRegion(canvas, 0.2007, 0.111, 0.636, 0.225, effW, effH, 'image/png');
+  const topFieldsImg = cropCanvasRegion(canvas, 0.2007, 0.098, 0.636, 0.252, effW, effH, 'image/png');
   const facultyImg = cropCanvasRegion(canvas, 0.775, 0.022, 0.2, 0.045, effW, effH, 'image/png');
 
   // Subject rows (y = 1368/3152 = 0.4340, 1460/3152 = 0.4632, 1552/3152 = 0.4924; height = 62/3152 = 0.0197)
@@ -197,39 +230,74 @@ async function extractFromRenderedCanvas(
     addl3Img,
   };
 
-  let zones: InterOcrZonesInput | null = null;
-  const isBrowserOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  const zones = await runOcrForPayload(payload);
+  const primary = parseInterOcrZones(zones, pageNum, fileName, serialNo, 'HYBRID_OCR');
 
-  if (isBrowserOnline && serverOcrAvailable !== false) {
+  // If fixed coordinate crop missed key fields on a shifted/new admit card format (e.g. missing studentName,
+  // fatherName, or registrationNo), automatically run a full-upper-card labeled OCR fallback pass.
+  if (
+    !primary.studentName ||
+    !primary.fatherName ||
+    !primary.registrationNo ||
+    !primary.schoolName
+  ) {
     try {
-      const response = await fetch('/api/ocr-zones', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      const fullUpperImg = cropCanvasRegion(canvas, 0.02, 0.02, 0.96, 0.56, effW, effH, 'image/png');
+      const fallbackZones = await runOcrForPayload({ topFieldsImg: fullUpperImg });
+      if (fallbackZones.topFieldsText && fallbackZones.topFieldsText.trim().length > 10) {
+        const recovered = parseInterOcrZones(
+          {
+            ...zones,
+            topFieldsText: fallbackZones.topFieldsText,
+            facultyText: zones.facultyText || fallbackZones.topFieldsText,
+          },
+          pageNum,
+          fileName,
+          serialNo,
+          'HYBRID_OCR'
+        );
 
-      const contentType = response.headers.get('content-type') || '';
-      if (response.ok && contentType.includes('application/json')) {
-        const data = (await response.json()) as Partial<InterOcrZonesInput>;
-        if (typeof data?.topFieldsText === 'string') {
-          serverOcrAvailable = true;
-          zones = data as InterOcrZonesInput;
-        } else {
-          serverOcrAvailable = false;
-        }
-      } else {
-        // Static hosts like Vercel return 404/405 or HTML rewrite for /api/ocr-zones
-        serverOcrAvailable = false;
+        const mergedRollCode = primary.rollCode || recovered.rollCode;
+        const mergedSchoolCode = primary.schoolCode || recovered.schoolCode || mergedRollCode;
+        const mergedSchoolName =
+          recovered.schoolName && (!primary.schoolName || recovered.schoolName.length > primary.schoolName.length)
+            ? recovered.schoolName
+            : primary.schoolName || recovered.schoolName;
+
+        return {
+          ...primary,
+          bsebUniqueId: primary.bsebUniqueId || recovered.bsebUniqueId,
+          schoolCode: mergedSchoolCode,
+          schoolName: mergedSchoolName,
+          studentName: primary.studentName || recovered.studentName,
+          motherName: primary.motherName || recovered.motherName,
+          fatherName: primary.fatherName || recovered.fatherName,
+          aadhaarNo: primary.aadhaarNo || recovered.aadhaarNo,
+          registrationNo: primary.registrationNo || recovered.registrationNo,
+          rollCode: mergedRollCode,
+          rollNumber:
+            primary.rollNumber && !/^X+$/i.test(primary.rollNumber)
+              ? primary.rollNumber
+              : recovered.rollNumber,
+          examCenter:
+            primary.examCenter && !/^X+$/i.test(primary.examCenter)
+              ? primary.examCenter
+              : recovered.examCenter,
+          gender: primary.gender !== 'OTHER' ? primary.gender : recovered.gender,
+          faculty:
+            zones.facultyText && /\b(SCIENCE|COMMERCE|ARTS)\b/i.test(zones.facultyText)
+              ? primary.faculty
+              : recovered.faculty,
+          studentCategory:
+            primary.studentCategory !== 'REGULAR'
+              ? primary.studentCategory
+              : recovered.studentCategory,
+        };
       }
     } catch {
-      // Network error or backend unreachable — seamlessly switch to client-side Tesseract OCR
-      serverOcrAvailable = false;
+      // Keep primary extraction if fallback OCR encounters an error
     }
   }
 
-  if (!zones) {
-    zones = await runBrowserOcrZones(payload);
-  }
-
-  return parseInterOcrZones(zones, pageNum, fileName, serialNo, 'HYBRID_OCR');
+  return primary;
 }
