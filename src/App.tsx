@@ -48,7 +48,7 @@ import {
   FilterState,
   TeacherAssignment,
 } from './types/admitCard';
-import { computeSummaryStats } from './utils/bsebParser';
+import { computeSummaryStats, isRecognizedAdmitCardRecord } from './utils/bsebParser';
 import { extractFromUploadedFile } from './utils/pdfExtractor';
 import {
   exportToExcel,
@@ -1448,6 +1448,7 @@ export default function App() {
     for (let fIdx = 0; fIdx < pdfOrImgFiles.length; fIdx++) {
       if (cancelExtractionRef.current) break;
       const file = pdfOrImgFiles[fIdx];
+      let skippedInvalidPages = 0;
 
       try {
         await extractFromUploadedFile(
@@ -1455,6 +1456,10 @@ export default function App() {
           runningSerialNo,
           (pageNum, totalPages, latestRecord) => {
             if (latestRecord) {
+              if (!isRecognizedAdmitCardRecord(latestRecord)) {
+                skippedInvalidPages++;
+                return;
+              }
               totalExtractedInBatch++;
               runningSerialNo++;
               batchRecords.push(latestRecord);
@@ -1471,6 +1476,12 @@ export default function App() {
           },
           () => cancelExtractionRef.current
         );
+
+        if (skippedInvalidPages > 0) {
+          batchErrors.push(
+            `${file.name}: ${skippedInvalidPages} page(s) skip kiye gaye — valid BSEB Admit Card format nahi mila.`
+          );
+        }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Failed to parse file';
         batchErrors.push(`${file.name}: ${msg}`);
@@ -1478,7 +1489,11 @@ export default function App() {
     }
 
     let statusSummary =
-      totalExtractedInBatch > 0 ? `${totalExtractedInBatch} admit cards extracted.` : '';
+      totalExtractedInBatch > 0
+        ? `${totalExtractedInBatch} admit cards extracted.`
+        : batchErrors.length > 0
+        ? 'Valid BSEB Admit Card format nahi mila.'
+        : '';
 
     if (batchRecords.length > 0) {
       const analysis = analyzeUploadBatchMismatch(

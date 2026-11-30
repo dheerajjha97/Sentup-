@@ -1637,3 +1637,51 @@ export function computeSummaryStats(records: AdmitCardRecord[]): SummaryStats {
 
   return stats;
 }
+
+/**
+ * Validates whether an extracted page actually resembles a BSEB Admit Card
+ * (preventing blank pages, invoices, notices, or unrelated PDFs from saving empty records).
+ */
+export function isRecognizedAdmitCardRecord(record: AdmitCardRecord): boolean {
+  const hasStudent = record.studentName.trim().length >= 2;
+  const hasParent =
+    record.motherName.trim().length >= 2 || record.fatherName.trim().length >= 2;
+  const hasUniqueId = /^\d{12,14}$/.test(record.bsebUniqueId.trim());
+  const hasRegNo = record.registrationNo.trim().length >= 5;
+  const hasRollNo =
+    Boolean(record.rollNumber.trim()) && !/^X+$/i.test(record.rollNumber.trim());
+  const subjectCount = [
+    record.langSubject1,
+    record.langSubject2,
+    record.compulsorySubject1,
+    record.compulsorySubject2,
+    record.compulsorySubject3,
+    record.compulsorySubject4,
+    record.additionalSubject,
+  ].filter((s) => Boolean(s && s.trim())).length;
+  const hasSubjects = subjectCount >= 2;
+  const hasSchoolCode =
+    /^\d{5}$/.test(record.schoolCode.trim()) ||
+    /^\d{5}$/.test(record.rollCode.trim());
+
+  const hasExamIdentityAnchor =
+    hasUniqueId || hasRegNo || hasRollNo || hasSubjects || hasSchoolCode;
+
+  const signalCount =
+    (hasStudent ? 1 : 0) +
+    (hasParent ? 1 : 0) +
+    (hasUniqueId ? 1 : 0) +
+    (hasRegNo ? 1 : 0) +
+    (hasRollNo ? 1 : 0) +
+    (hasSubjects ? 1 : 0) +
+    (hasSchoolCode ? 1 : 0);
+
+  if (!hasExamIdentityAnchor || signalCount < 2) return false;
+  return (
+    hasStudent ||
+    hasRegNo ||
+    (hasUniqueId && (hasParent || hasSubjects || hasSchoolCode))
+  );
+}
+
+

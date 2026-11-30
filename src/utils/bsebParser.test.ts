@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeInterSubjectCell,
   inferGenderFromBsebId,
+  isRecognizedAdmitCardRecord,
   parseMatricTextItems,
   parseInterOcrZones,
   computeSummaryStats,
@@ -493,6 +494,27 @@ R-23306-0027-25 REGULAR
   assert.equal(record.motherName, 'SUNITA DEVI');
   assert.equal(record.fatherName, 'RAMU YADAV');
   assert.equal(record.registrationNo, 'R-23306-0027-25');
+  assert.equal(isRecognizedAdmitCardRecord(record), true);
+});
+
+test('isRecognizedAdmitCardRecord rejects unrelated/wrong-format PDFs with missing student and exam identity', () => {
+  const randomDocItems: PdfTextItem[] = [
+    { str: 'ELECTRICITY BILL RECEIPT', x: 100, y: 700 },
+    { str: 'Consumer Account No: 998877', x: 100, y: 680 },
+    { str: 'Total Payable Amount: Rs. 1,450', x: 100, y: 660 },
+    { str: 'Due Date: 15-12-2026', x: 100, y: 640 },
+  ];
+
+  const wrongMatricRecord = parseMatricTextItems(randomDocItems, 1, 'wrong_bill.pdf', 1);
+  assert.equal(isRecognizedAdmitCardRecord(wrongMatricRecord), false);
+
+  const wrongOcrRecord = parseInterOcrZones(
+    { topFieldsText: 'MONTHLY FEE NOTICE\nPay before 10th of month' },
+    1,
+    'notice.pdf',
+    2
+  );
+  assert.equal(isRecognizedAdmitCardRecord(wrongOcrRecord), false);
 });
 
 
