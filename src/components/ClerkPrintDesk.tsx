@@ -1078,6 +1078,10 @@ export const ClerkPrintDesk: React.FC<ClerkPrintDeskProps> = ({
           ) : null}
         </>
       )}
+      <footer className="mt-8 pt-4 border-t border-slate-200/70 text-center text-xs text-slate-500 print:hidden">
+        BSEB School &amp; Marks Portal · Designed &amp; Developed by{' '}
+        <span className="font-semibold text-slate-800">Dheeraj Jha</span>
+      </footer>
     </div>
   );
 };

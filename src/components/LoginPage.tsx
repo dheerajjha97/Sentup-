@@ -251,6 +251,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               <span aria-hidden="true">·</span>
               <span>Cloud Synced</span>
             </div>
+            <p className="text-xs text-slate-500 text-center">
+              Designed &amp; Developed by{' '}
+              <span className="font-semibold text-slate-800">Dheeraj Jha</span>
+            </p>
           </div>
         </div>
       </motion.main>

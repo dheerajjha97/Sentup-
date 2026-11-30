@@ -2504,6 +2504,10 @@ export default function App() {
                 </div>
               )}
             </nav>
+            <div className="shrink-0 border-t border-slate-100 bg-slate-50/70 px-4 py-2.5 text-[11px] text-slate-500 flex items-center justify-between">
+              <span>Designed &amp; Developed by</span>
+              <span className="font-semibold text-slate-800">Dheeraj Jha</span>
+            </div>
           </motion.aside>
         </div>
       )}
