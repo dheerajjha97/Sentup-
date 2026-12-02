@@ -117,6 +117,7 @@ export interface AdmitCardRecord {
   // Firestore Cloud Sync & Teacher/Clerk RBAC metadata
   ownerId?: string;
   firestoreDocId?: string;
+  batchDocId?: string;
   assignedTeacherEmails?: string[];
   assignedClerkEmails?: string[];
   teacherEnteredSlots?: string[];

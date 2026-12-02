@@ -28,4 +28,8 @@
 9. **Array Overflow Denial-of-Wallet**: Creating `/teacherAssignments/ta_1` with 40 subjects (> 25 max) or `/students/stu_1` with 35 teacher emails (> 30 max) -> `PERMISSION_DENIED`.
 10. **Nested Marks Value Poisoning**: Assigned teacher updating `interSentUp.elective1Theory` with a 100-char string (> 16 max) or number type instead of string -> `PERMISSION_DENIED`.
 11. **Client Timestamp Forgery**: Creating or updating with a forged `createdAt` or `updatedAt` != `request.time` -> `PERMISSION_DENIED`.
-12. **Unassigned School Cross-Read**: Teacher assigned only to School `51803` trying to read/update a student belonging to School `99999` (where their email is not in `assignedTeacherEmails`) -> `PERMISSION_DENIED`.
+12. **Unassigned School Cross-Read**: Teacher assigned only to School `51803` trying to read/update a student or batch belonging to School `99999` (where their email is not in `assignedTeacherEmails`) -> `PERMISSION_DENIED`.
+13. **Teacher Batch Key-Set Tampering (`/studentBatches`)**: Assigned teacher attempting to add a new student key, delete an existing student key, or modify `assignedTeacherEmails` / `assignedClerkEmails` / `studentCount` on `/studentBatches/{batchId}` -> `PERMISSION_DENIED`.
+14. **Clerk Batch Write Attempt (`/studentBatches`)**: Assigned read-only clerk attempting `create`, `update`, or `delete` on `/studentBatches/{batchId}` -> `PERMISSION_DENIED`.
+15. **Batch Map Overflow Denial-of-Wallet (`/studentBatches`)**: Creating or updating `/studentBatches/{batchId}` with `students.size() > 120` or `studentCount > 120` -> `PERMISSION_DENIED`.
+

@@ -433,7 +433,7 @@ export default function App() {
     }
     syncTimerRef.current = window.setTimeout(() => {
       flushPendingStudentSync();
-    }, 450);
+    }, 1200);
 
     if (isMarksEdit) {
       marksActivityCountRef.current += changedList.length;

@@ -20,7 +20,12 @@ import {
   MatricSentUpMarks,
   TeacherAssignment,
 } from '../types/admitCard';
-import { User, logAppActivity, updateStudentMarksAsTeacher } from '../firebase';
+import {
+  User,
+  batchUpdateStudentMarksAsTeacher,
+  logAppActivity,
+  updateStudentMarksAsTeacher,
+} from '../firebase';
 import { getEffectiveInterSentUp, getEffectiveMatricSentUp } from '../utils/marksAndFormat';
 import {
   canonicalSubjectKey,
@@ -650,6 +655,7 @@ export const TeacherMarksPortal: React.FC<TeacherMarksPortalProps> = ({
     setIsSavingAll(true);
     let savedCount = 0;
     try {
+      const batchPayloads: Array<{ record: AdmitCardRecord; teacherEnteredSlots: string[] }> = [];
       for (const docKey of dirtyDocIds) {
         const rec = assignedStudents.find((s) => (s.firestoreDocId || s.id) === docKey);
         if (!rec) continue;
@@ -662,10 +668,11 @@ export const TeacherMarksPortal: React.FC<TeacherMarksPortalProps> = ({
           matricSentUp: nextMatric,
           teacherEnteredSlots: nextTeacherSlots,
         };
-        await updateStudentMarksAsTeacher(updatedRec, nextTeacherSlots);
-        savedCount += 1;
+        batchPayloads.push({ record: updatedRec, teacherEnteredSlots: nextTeacherSlots });
       }
-      if (savedCount > 0) {
+      if (batchPayloads.length > 0) {
+        await batchUpdateStudentMarksAsTeacher(batchPayloads);
+        savedCount = batchPayloads.length;
         void logAppActivity({
           actorRole: 'TEACHER',
           action: 'TEACHER_MARKS_SAVE',

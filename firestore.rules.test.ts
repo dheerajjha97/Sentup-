@@ -5,7 +5,7 @@
 export interface DirtyDozenCase {
   id: number;
   name: string;
-  collection: 'students' | 'teacherAssignments';
+  collection: 'students' | 'studentBatches' | 'teacherAssignments';
   operation: 'get' | 'list' | 'create' | 'update' | 'delete';
   expected: 'PERMISSION_DENIED';
   payloadSummary: string;
@@ -107,5 +107,29 @@ export const DIRTY_DOZEN_SECURITY_CASES: DirtyDozenCase[] = [
     operation: 'get',
     expected: 'PERMISSION_DENIED',
     payloadSummary: 'teacher assigned to school 51803 tries to read student from school 99999',
+  },
+  {
+    id: 13,
+    name: 'Teacher Batch Key-Set Tampering',
+    collection: 'studentBatches',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    payloadSummary: 'assigned teacher attempts to inject a new student key, remove an existing student key, or mutate batch metadata in /studentBatches',
+  },
+  {
+    id: 14,
+    name: 'Clerk Batch Write Escalation',
+    collection: 'studentBatches',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    payloadSummary: 'read-only clerk in assignedClerkEmails attempts to update or delete /studentBatches document',
+  },
+  {
+    id: 15,
+    name: 'Batch Map Overflow Denial-of-Wallet',
+    collection: 'studentBatches',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payloadSummary: 'create payload includes students map with > 120 entries or undeclared shadow field',
   },
 ];

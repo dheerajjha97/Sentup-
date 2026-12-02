@@ -128,6 +128,29 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStudentBatch(data) {
+      return data.keys().hasAll([
+          'ownerId', 'schoolCode', 'examType', 'chunkIndex', 'studentCount',
+          'assignedTeacherEmails', 'assignedClerkEmails', 'students',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'schoolCode', 'examType', 'chunkIndex', 'studentCount',
+          'assignedTeacherEmails', 'assignedClerkEmails', 'students',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_-]+$')
+        && data.schoolCode is string && data.schoolCode.size() <= 32
+        && data.examType in ['MATRIC (10th)', 'INTERMEDIATE (+2)']
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 1000
+        && data.studentCount is number && data.studentCount >= 0 && data.studentCount <= 120
+        && isValidStringList(data.assignedTeacherEmails, 0, 30)
+        && isValidStringList(data.assignedClerkEmails, 0, 30)
+        && data.students is map && data.students.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidTeacherAssignment(data) {
       return data.keys().hasAll([
           'ownerId', 'ownerEmail', 'teacherName', 'teacherEmail',
@@ -462,6 +485,67 @@ service cloud.firestore {
 
       allow delete: if hasVerifiedEmail()
         && isValidId(studentId)
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /studentBatches/{batchId} {
+      allow get: if hasVerifiedEmail()
+        && isValidId(batchId)
+        && (
+          resource == null
+          || resource.data.ownerId == request.auth.uid
+          || isStudentAssignedTeacher(resource.data)
+          || isStudentAssignedClerk(resource.data)
+          || isAdmin()
+        );
+
+      // Pillar 8: Zero get()/exists() in allow list; strictly enforces resource.data boundaries
+      allow list: if hasVerifiedEmail()
+        && (
+          resource.data.ownerId == request.auth.uid
+          || request.auth.token.email in resource.data.assignedTeacherEmails
+          || callerEmail() in resource.data.assignedTeacherEmails
+          || request.auth.token.email in resource.data.assignedClerkEmails
+          || callerEmail() in resource.data.assignedClerkEmails
+          || isSuperAdminEmail()
+        );
+
+      // Clerks strictly cannot create, update, or delete student batches
+      allow create: if hasVerifiedEmail()
+        && isValidId(batchId)
+        && isValidStudentBatch(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // Pillar 4: Tiered Action-Based Update (Owner/Admin vs Assigned Teacher Marks-Only; Clerks strictly Read-Only)
+      allow update: if hasVerifiedEmail()
+        && isValidId(batchId)
+        && isValidStudentBatch(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (
+          // Tier 1: Owner or Admin full batch update
+          (
+            (resource.data.ownerId == request.auth.uid || isAdmin())
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'schoolCode', 'examType', 'chunkIndex', 'studentCount',
+              'assignedTeacherEmails', 'assignedClerkEmails', 'students', 'updatedAt'
+            ])
+          )
+          ||
+          // Tier 2: Assigned Teacher restricted strictly to updating marks inside existing students (cannot add/delete students or alter batch metadata)
+          (
+            isStudentAssignedTeacher(resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['students', 'updatedAt'])
+            && request.resource.data.students.keys().hasAll(resource.data.students.keys())
+            && request.resource.data.students.keys().hasOnly(resource.data.students.keys())
+          )
+        );
+
+      allow delete: if hasVerifiedEmail()
+        && isValidId(batchId)
         && (resource.data.ownerId == request.auth.uid || isAdmin());
     }
 

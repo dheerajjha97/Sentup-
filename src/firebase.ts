@@ -8,7 +8,10 @@ import {
   User,
 } from 'firebase/auth';
 import {
+  initializeFirestore,
   getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc,
   getDocFromServer,
   getDoc,
@@ -25,6 +28,7 @@ import {
   serverTimestamp,
   Timestamp,
   writeBatch,
+  DocumentReference,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
@@ -47,12 +51,95 @@ import {
   SavedLetterProfile,
 } from './utils/letterPadProfile';
 import { SchoolCodePair, SchoolCodeRule } from './utils/schoolCodeGuard';
+import {
+  BatchStateDoc,
+  CompactStudentMapEntry,
+  UpsertBatchInputItem,
+  planDeleteFromBatches,
+  planUpsertIntoBatches,
+  recomputeBatchAggregates,
+  sanitizeBatchKey,
+} from './utils/studentBatchPacker';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createFirestoreWithOfflineCache() {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreWithOfflineCache();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Phase 1 Quota Optimization: Track known-existing doc paths & TTL caches to eliminate pre-write getDoc reads
+const knownExistingDocPaths = new Set<string>();
+const CONFIG_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function isNotFoundOrPreconditionError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'not-found' ||
+    code === 'permission-denied' ||
+    /No document to update|NOT_FOUND/i.test(msg)
+  );
+}
+
+/**
+ * Saves a document WITHOUT an extra pre-write `getDoc` read:
+ * - If `forceCreate` is true -> direct `setDoc` (0 reads, 1 write).
+ * - If doc is known to exist -> direct `updateDoc` (0 reads, 1 write).
+ * - Otherwise tries `updateDoc` first and falls back to `setDoc` on not-found (0 reads, 1 write).
+ */
+async function upsertWithoutPreRead(
+  docRef: DocumentReference,
+  path: string,
+  updateFields: Record<string, unknown>,
+  createFields: Record<string, unknown>,
+  options?: { forceCreate?: boolean; silent?: boolean }
+): Promise<void> {
+  const silent = Boolean(options?.silent);
+  if (options?.forceCreate && !knownExistingDocPaths.has(path)) {
+    try {
+      await setDoc(docRef, createFields);
+      knownExistingDocPaths.add(path);
+      return;
+    } catch (error) {
+      if (!silent) handleFirestoreError(error, OperationType.CREATE, path);
+      return;
+    }
+  }
+
+  try {
+    await updateDoc(docRef, updateFields);
+    knownExistingDocPaths.add(path);
+    return;
+  } catch (updateErr) {
+    if (!isNotFoundOrPreconditionError(updateErr)) {
+      if (!silent) handleFirestoreError(updateErr, OperationType.UPDATE, path);
+      return;
+    }
+    try {
+      await setDoc(docRef, createFields);
+      knownExistingDocPaths.add(path);
+    } catch (createErr) {
+      if (!silent) handleFirestoreError(createErr, OperationType.CREATE, path);
+    }
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -178,7 +265,7 @@ export function buildStudentFirestorePayload(
   assignedTeacherEmails?: string[],
   assignedClerkEmails?: string[]
 ) {
-  const validExamType =
+  const validExamType: ExamType =
     record.examType === 'MATRIC (10th)' ? 'MATRIC (10th)' : 'INTERMEDIATE (+2)';
   const validFaculty = ['SECONDARY', 'ARTS', 'SCIENCE', 'COMMERCE', 'VOCATIONAL'].includes(
     record.faculty
@@ -255,81 +342,272 @@ export function buildStudentFirestorePayload(
   };
 }
 
-// In-memory cache of student doc createdAt timestamps (populated by live subscription)
-// so single/batch edits preserve immutable createdAt without N sequential getDoc calls.
-const studentCreatedAtCache = new Map<string, Timestamp>();
+// ============================================================================
+// Phase 2: Chunked Student Batch Storage (/studentBatches) — 95%+ Read/Write Cut
+// ============================================================================
+
+let ownerBatchesUid: string | null = null;
+let ownerBatchesLoaded = false;
+let ownerBatchesMap = new Map<string, BatchStateDoc>();
+const ownerLegacyDocIdByStudentKey = new Map<string, string>();
+let ownerMigrationInFlightUid: string | null = null;
+
+function getMigrationStorageKey(uid: string): string {
+  return `bseb_student_batches_migrated_v1_${uid}`;
+}
+
+function isLegacyMigrationMarkedDone(uid: string): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(getMigrationStorageKey(uid)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markLegacyMigrationDone(uid: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(getMigrationStorageKey(uid), '1');
+    }
+  } catch {
+    // ignore storage limits
+  }
+}
+
+function resetOwnerBatchState(uid: string): void {
+  ownerBatchesUid = uid;
+  ownerBatchesLoaded = false;
+  ownerBatchesMap = new Map<string, BatchStateDoc>();
+  ownerLegacyDocIdByStudentKey.clear();
+}
+
+function buildCompactStudentEntry(
+  record: AdmitCardRecord,
+  ownerId: string,
+  assignedTeacherEmails?: string[],
+  assignedClerkEmails?: string[]
+): { studentKey: string; entry: CompactStudentMapEntry } {
+  const base = buildStudentFirestorePayload(
+    record,
+    ownerId,
+    assignedTeacherEmails,
+    assignedClerkEmails
+  );
+  const { ownerId: _omitOwner, ...rest } = base;
+  const studentKey = sanitizeBatchKey(record.id);
+  return {
+    studentKey,
+    entry: {
+      id: studentKey,
+      ...rest,
+    },
+  };
+}
+
+function parseBatchDocSnapshot(docId: string, data: Record<string, unknown>): BatchStateDoc {
+  const rawStudents =
+    data.students && typeof data.students === 'object' && !Array.isArray(data.students)
+      ? (data.students as Record<string, Record<string, unknown>>)
+      : {};
+  const students: Record<string, CompactStudentMapEntry> = {};
+
+  for (const [rawKey, rawVal] of Object.entries(rawStudents)) {
+    if (!rawVal || typeof rawVal !== 'object') continue;
+    const key = sanitizeBatchKey(String(rawVal.id || rawKey));
+    const rec = mapFirestoreDocToAdmitCardRecord(key, {
+      ...rawVal,
+      ownerId: data.ownerId,
+    });
+    const built = buildCompactStudentEntry(
+      rec,
+      String(data.ownerId || ''),
+      rec.assignedTeacherEmails,
+      rec.assignedClerkEmails
+    );
+    students[key] = built.entry;
+  }
+
+  return {
+    batchDocId: docId,
+    ownerId: String(data.ownerId || ''),
+    schoolCode: String(data.schoolCode || ''),
+    examType: data.examType === 'MATRIC (10th)' ? 'MATRIC (10th)' : 'INTERMEDIATE (+2)',
+    chunkIndex: Number(data.chunkIndex) || 0,
+    students,
+    assignedTeacherEmails: Array.isArray(data.assignedTeacherEmails)
+      ? data.assignedTeacherEmails.map((e) => String(e).toLowerCase())
+      : [],
+    assignedClerkEmails: Array.isArray(data.assignedClerkEmails)
+      ? data.assignedClerkEmails.map((e) => String(e).toLowerCase())
+      : [],
+    existsInCloud: true,
+  };
+}
+
+function mapCompactEntryToAdmitCardRecord(
+  studentKey: string,
+  entry: CompactStudentMapEntry,
+  ownerId: string,
+  batchDocId: string,
+  useCompositeDocId = false
+): AdmitCardRecord {
+  const base = mapFirestoreDocToAdmitCardRecord(
+    studentKey,
+    {
+      ...entry,
+      ownerId,
+    } as Record<string, unknown>
+  );
+  return {
+    ...base,
+    id: studentKey,
+    ownerId,
+    batchDocId,
+    firestoreDocId: useCompositeDocId ? `${batchDocId}__${studentKey}` : studentKey,
+  };
+}
+
+async function ensureOwnerBatchesHydrated(ownerId: string): Promise<void> {
+  if (ownerBatchesUid !== ownerId) {
+    resetOwnerBatchState(ownerId);
+  }
+  if (ownerBatchesLoaded) return;
+
+  try {
+    const q = query(collection(db, 'studentBatches'), where('ownerId', '==', ownerId));
+    const snap = await getDocs(q);
+    snap.docs.forEach((d) => {
+      const parsed = parseBatchDocSnapshot(d.id, d.data() as Record<string, unknown>);
+      ownerBatchesMap.set(d.id, parsed);
+      knownExistingDocPaths.add(`studentBatches/${d.id}`);
+    });
+    ownerBatchesLoaded = true;
+  } catch (err) {
+    console.warn('Initial studentBatches hydration warning:', err);
+  }
+}
+
+async function commitBatchPlanToFirestore(
+  ownerId: string,
+  nextBatches: Map<string, BatchStateDoc>,
+  dirtyBatchIds: string[],
+  deletedBatchIds: string[]
+): Promise<void> {
+  ownerBatchesMap = nextBatches;
+  ownerBatchesUid = ownerId;
+  ownerBatchesLoaded = true;
+
+  if (dirtyBatchIds.length === 0 && deletedBatchIds.length === 0) return;
+
+  interface BatchOp {
+    kind: 'update' | 'create' | 'delete';
+    docId: string;
+    mutableFields?: Record<string, unknown>;
+    createFields?: Record<string, unknown>;
+  }
+
+  const ops: BatchOp[] = [];
+
+  for (const docId of dirtyBatchIds) {
+    const batch = nextBatches.get(docId);
+    if (!batch) continue;
+    const agg = recomputeBatchAggregates(batch);
+    batch.assignedTeacherEmails = agg.assignedTeacherEmails;
+    batch.assignedClerkEmails = agg.assignedClerkEmails;
+
+    const mutableFields: Record<string, unknown> = {
+      schoolCode: clampStr(batch.schoolCode, 32),
+      examType: batch.examType === 'MATRIC (10th)' ? 'MATRIC (10th)' : 'INTERMEDIATE (+2)',
+      chunkIndex: Math.max(0, Math.min(1000, Math.floor(batch.chunkIndex))),
+      studentCount: agg.studentCount,
+      assignedTeacherEmails: agg.assignedTeacherEmails,
+      assignedClerkEmails: agg.assignedClerkEmails,
+      students: batch.students,
+      updatedAt: serverTimestamp(),
+    };
+
+    const createFields: Record<string, unknown> = {
+      ownerId: clampStr(ownerId, 128),
+      ...mutableFields,
+      createdAt: serverTimestamp(),
+    };
+
+    const exists = batch.existsInCloud || knownExistingDocPaths.has(`studentBatches/${docId}`);
+    ops.push({
+      kind: exists ? 'update' : 'create',
+      docId,
+      mutableFields,
+      createFields,
+    });
+  }
+
+  for (const docId of deletedBatchIds) {
+    ops.push({ kind: 'delete', docId });
+  }
+
+  const CHUNK_OPS = 250;
+  for (let i = 0; i < ops.length; i += CHUNK_OPS) {
+    const slice = ops.slice(i, i + CHUNK_OPS);
+    const wb = writeBatch(db);
+    for (const op of slice) {
+      const ref = doc(db, 'studentBatches', op.docId);
+      if (op.kind === 'delete') {
+        wb.delete(ref);
+      } else if (op.kind === 'update' && op.mutableFields) {
+        wb.update(ref, op.mutableFields);
+      } else if (op.createFields) {
+        wb.set(ref, op.createFields);
+      }
+    }
+
+    try {
+      await wb.commit();
+      for (const op of slice) {
+        const path = `studentBatches/${op.docId}`;
+        if (op.kind === 'delete') {
+          knownExistingDocPaths.delete(path);
+        } else {
+          knownExistingDocPaths.add(path);
+          const b = ownerBatchesMap.get(op.docId);
+          if (b) b.existsInCloud = true;
+        }
+      }
+    } catch {
+      // Safe fallback per chunk doc (handles rare create-vs-update mismatch cleanly with 0 pre-reads)
+      for (const op of slice) {
+        const ref = doc(db, 'studentBatches', op.docId);
+        const path = `studentBatches/${op.docId}`;
+        if (op.kind === 'delete') {
+          try {
+            await deleteDoc(ref);
+            knownExistingDocPaths.delete(path);
+          } catch (delErr) {
+            if (!isNotFoundOrPreconditionError(delErr)) {
+              handleFirestoreError(delErr, OperationType.DELETE, path);
+            }
+          }
+        } else if (op.mutableFields && op.createFields) {
+          await upsertWithoutPreRead(ref, path, op.mutableFields, op.createFields);
+          const b = ownerBatchesMap.get(op.docId);
+          if (b) b.existsInCloud = true;
+        }
+      }
+    }
+  }
+}
 
 export async function upsertStudentInFirestore(
   record: AdmitCardRecord,
   activeAssignments?: TeacherAssignment[],
   activeClerkAssignments?: ClerkAssignment[]
 ): Promise<void> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) return;
-
-  const docId = sanitizeDocId(`${currentUser.uid}_${record.id}`);
-  const path = `students/${docId}`;
-  const docRef = doc(db, 'students', docId);
-  const computedEmails = activeAssignments
-    ? computeAssignedTeacherEmailsForStudent(record, activeAssignments)
-    : record.assignedTeacherEmails;
-  const computedClerkEmails = activeClerkAssignments
-    ? computeAssignedClerkEmailsForStudent(record, activeClerkAssignments)
-    : record.assignedClerkEmails;
-  const basePayload = buildStudentFirestorePayload(
-    record,
-    currentUser.uid,
-    computedEmails,
-    computedClerkEmails
-  );
-
-  let existingCreatedAt: Timestamp | null = studentCreatedAtCache.get(docId) ?? null;
-  let exists = Boolean(existingCreatedAt);
-
-  if (!exists) {
-    try {
-      const snap = await getDoc(docRef);
-      exists = snap.exists();
-      if (exists) {
-        const rawCreatedAt = snap.data()?.createdAt;
-        existingCreatedAt = rawCreatedAt instanceof Timestamp ? rawCreatedAt : null;
-        if (existingCreatedAt) {
-          studentCreatedAtCache.set(docId, existingCreatedAt);
-        }
-      }
-    } catch (error) {
-      console.warn('Pre-write document check failed, defaulting to creation mode:', error);
-      exists = false;
-    }
-  }
-
-  if (exists) {
-    try {
-      await setDoc(docRef, {
-        ...basePayload,
-        createdAt: existingCreatedAt || serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  } else {
-    try {
-      await setDoc(docRef, {
-        ...basePayload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
-  }
+  await syncAllStudentsToFirestore([record], activeAssignments, activeClerkAssignments);
 }
 
 /**
- * Fast, quota-friendly chunked batch sync for one or many changed student records.
- * Uses cached createdAt timestamps (populated by live subscription) and writeBatch (max 300/batch)
- * instead of N sequential getDoc + setDoc round-trips.
+ * Phase 2 Ultra-Low-Write Batch Sync:
+ * Packs changed students into School+Class chunk documents (up to 100 students / 450KB per doc).
+ * Uploading 200 students = 2 writes (instead of 200 writes + 200 reads).
  */
 export async function syncAllStudentsToFirestore(
   records: AdmitCardRecord[],
@@ -339,97 +617,70 @@ export async function syncAllStudentsToFirestore(
   const currentUser = auth.currentUser;
   if (!currentUser || records.length === 0) return;
 
-  // For single record, direct upsert avoids extra overhead
-  if (records.length === 1) {
-    await upsertStudentInFirestore(records[0], activeAssignments, activeClerkAssignments);
-    return;
-  }
+  await ensureOwnerBatchesHydrated(currentUser.uid);
 
-  // Deduplicate by sanitized docId keeping the latest record entry
-  const deduped = new Map<string, AdmitCardRecord>();
+  const deduped = new Map<string, UpsertBatchInputItem>();
   for (const rec of records) {
-    const docId = sanitizeDocId(`${currentUser.uid}_${rec.id}`);
-    deduped.set(docId, rec);
+    const computedEmails = activeAssignments
+      ? computeAssignedTeacherEmailsForStudent(rec, activeAssignments)
+      : rec.assignedTeacherEmails;
+    const computedClerkEmails = activeClerkAssignments
+      ? computeAssignedClerkEmailsForStudent(rec, activeClerkAssignments)
+      : rec.assignedClerkEmails;
+    const { studentKey, entry } = buildCompactStudentEntry(
+      rec,
+      currentUser.uid,
+      computedEmails,
+      computedClerkEmails
+    );
+    deduped.set(studentKey, {
+      studentKey,
+      schoolCode: entry.schoolCode || entry.rollCode || '',
+      examType: entry.examType,
+      entry,
+    });
   }
 
-  // If any docId is missing from createdAt cache, do ONE single collection query instead of N getDocs
-  let hasUncached = false;
-  for (const docId of deduped.keys()) {
-    if (!studentCreatedAtCache.has(docId)) {
-      hasUncached = true;
-      break;
-    }
-  }
-  if (hasUncached) {
-    try {
-      const q = query(collection(db, 'students'), where('ownerId', '==', currentUser.uid));
-      const snap = await getDocs(q);
-      snap.docs.forEach((d) => {
-        const rawCreatedAt = d.data()?.createdAt;
-        if (rawCreatedAt instanceof Timestamp) {
-          studentCreatedAtCache.set(d.id, rawCreatedAt);
-        }
-      });
-    } catch (err) {
-      console.warn('Batch createdAt prefetch skipped:', err);
-    }
-  }
+  const plan = planUpsertIntoBatches(
+    ownerBatchesMap,
+    currentUser.uid,
+    Array.from(deduped.values())
+  );
 
-  const entries = Array.from(deduped.entries());
-  const CHUNK_SIZE = 300;
-  for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
-    const slice = entries.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    const payloads: Array<{ docId: string; data: Record<string, unknown> }> = [];
-
-    for (const [docId, rec] of slice) {
-      const computedEmails = activeAssignments
-        ? computeAssignedTeacherEmailsForStudent(rec, activeAssignments)
-        : rec.assignedTeacherEmails;
-      const computedClerkEmails = activeClerkAssignments
-        ? computeAssignedClerkEmailsForStudent(rec, activeClerkAssignments)
-        : rec.assignedClerkEmails;
-      const basePayload = buildStudentFirestorePayload(
-        rec,
-        currentUser.uid,
-        computedEmails,
-        computedClerkEmails
-      );
-      const cachedCreatedAt = studentCreatedAtCache.get(docId);
-      const docData = {
-        ...basePayload,
-        createdAt: cachedCreatedAt || serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      payloads.push({ docId, data: docData });
-      batch.set(doc(db, 'students', docId), docData);
-    }
-
-    try {
-      await batch.commit();
-    } catch {
-      // Fallback to individual writes so one legacy doc issue never blocks the rest
-      for (const item of payloads) {
-        try {
-          await setDoc(doc(db, 'students', item.docId), item.data);
-        } catch (docErr) {
-          console.error(`Failed syncing student doc ${item.docId}:`, docErr);
-        }
-      }
-    }
-  }
+  await commitBatchPlanToFirestore(
+    currentUser.uid,
+    plan.nextBatches,
+    plan.dirtyBatchIds,
+    plan.deletedBatchIds
+  );
 }
 
 export async function deleteStudentFromFirestore(recordId: string): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser) return;
 
-  const docId = sanitizeDocId(`${currentUser.uid}_${recordId}`);
-  const path = `students/${docId}`;
-  try {
-    await deleteDoc(doc(db, 'students', docId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+  await ensureOwnerBatchesHydrated(currentUser.uid);
+
+  const key = sanitizeBatchKey(recordId);
+  const plan = planDeleteFromBatches(ownerBatchesMap, [key]);
+  await commitBatchPlanToFirestore(
+    currentUser.uid,
+    plan.nextBatches,
+    plan.dirtyBatchIds,
+    plan.deletedBatchIds
+  );
+
+  // Also clean up legacy /students doc if still present before background migration completed
+  const legacyDocId = ownerLegacyDocIdByStudentKey.get(key);
+  if (legacyDocId) {
+    try {
+      await deleteDoc(doc(db, 'students', legacyDocId));
+      ownerLegacyDocIdByStudentKey.delete(key);
+    } catch (error) {
+      if (!isNotFoundOrPreconditionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, `students/${legacyDocId}`);
+      }
+    }
   }
 }
 
@@ -437,15 +688,35 @@ export async function clearAllUserStudentsFromFirestore(records: AdmitCardRecord
   const currentUser = auth.currentUser;
   if (!currentUser || records.length === 0) return;
 
-  const batch = writeBatch(db);
-  for (const r of records) {
-    const docId = sanitizeDocId(`${currentUser.uid}_${r.id}`);
-    batch.delete(doc(db, 'students', docId));
+  await ensureOwnerBatchesHydrated(currentUser.uid);
+
+  const keys = records.map((r) => sanitizeBatchKey(r.id));
+  const plan = planDeleteFromBatches(ownerBatchesMap, keys);
+  await commitBatchPlanToFirestore(
+    currentUser.uid,
+    plan.nextBatches,
+    plan.dirtyBatchIds,
+    plan.deletedBatchIds
+  );
+
+  // Clean up any unmigrated legacy /students docs in chunks of 300
+  const legacyIdsToDelete: string[] = [];
+  for (const key of keys) {
+    const legId = ownerLegacyDocIdByStudentKey.get(key);
+    if (legId) {
+      legacyIdsToDelete.push(legId);
+      ownerLegacyDocIdByStudentKey.delete(key);
+    }
   }
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, 'students');
+  for (let i = 0; i < legacyIdsToDelete.length; i += 300) {
+    const slice = legacyIdsToDelete.slice(i, i + 300);
+    const wb = writeBatch(db);
+    slice.forEach((docId) => wb.delete(doc(db, 'students', docId)));
+    try {
+      await wb.commit();
+    } catch (error) {
+      console.warn('Legacy student cleanup warning:', error);
+    }
   }
 }
 
@@ -514,29 +785,141 @@ function mapFirestoreDocToAdmitCardRecord(
   };
 }
 
+/**
+ * Admin: Subscribes to chunked /studentBatches (1 read per 100 students, backed by IndexedDB cache)
+ * AND automatically migrates any legacy /students docs on first load with zero downtime or data loss.
+ */
 export function subscribeToUserStudents(
   user: User,
   onData: (records: AdmitCardRecord[]) => void
 ): () => void {
-  const q = query(collection(db, 'students'), where('ownerId', '==', user.uid));
-  return onSnapshot(
+  if (ownerBatchesUid !== user.uid) {
+    resetOwnerBatchState(user.uid);
+  }
+
+  let active = true;
+  let initialBatchSnapshotSeen = false;
+  const batchStudentsByKey = new Map<string, AdmitCardRecord>();
+  const legacyStudentsByKey = new Map<string, AdmitCardRecord>();
+
+  const emitMerged = () => {
+    if (!active) return;
+    const merged = new Map<string, AdmitCardRecord>();
+    for (const [k, v] of legacyStudentsByKey.entries()) {
+      merged.set(k, v);
+    }
+    for (const [k, v] of batchStudentsByKey.entries()) {
+      merged.set(k, v);
+    }
+    const loaded = Array.from(merged.values());
+    loaded.sort((a, b) => a.serialNo - b.serialNo);
+    onData(loaded.map((r, i) => ({ ...r, serialNo: i + 1 })));
+  };
+
+  const runLegacyMigrationIfNeeded = async () => {
+    if (!active || isLegacyMigrationMarkedDone(user.uid) || ownerMigrationInFlightUid === user.uid) {
+      return;
+    }
+    ownerMigrationInFlightUid = user.uid;
+    try {
+      const legacyQuery = query(collection(db, 'students'), where('ownerId', '==', user.uid));
+      const snap = await getDocs(legacyQuery);
+      if (!active) return;
+
+      if (snap.empty) {
+        markLegacyMigrationDone(user.uid);
+        return;
+      }
+
+      const prefix = `${user.uid}_`;
+      const legacyDocsToMigrate: AdmitCardRecord[] = [];
+      const legacyDocIdsToDelete: string[] = [];
+
+      snap.docs.forEach((d) => {
+        const rec = mapFirestoreDocToAdmitCardRecord(
+          d.id,
+          d.data() as Record<string, unknown>,
+          prefix
+        );
+        const key = sanitizeBatchKey(rec.id);
+        legacyStudentsByKey.set(key, { ...rec, id: key });
+        ownerLegacyDocIdByStudentKey.set(key, d.id);
+        legacyDocIdsToDelete.push(d.id);
+        if (!batchStudentsByKey.has(key)) {
+          legacyDocsToMigrate.push({ ...rec, id: key });
+        }
+      });
+
+      // Immediately display all legacy students so user never sees a gap during migration
+      emitMerged();
+
+      // Pack & commit legacy students into /studentBatches (e.g., 500 legacy docs -> 5 batch writes!)
+      if (legacyDocsToMigrate.length > 0) {
+        await syncAllStudentsToFirestore(legacyDocsToMigrate);
+      }
+
+      if (!active) return;
+
+      // Only delete legacy /students docs AFTER /studentBatches writes succeeded 100%
+      for (let i = 0; i < legacyDocIdsToDelete.length; i += 300) {
+        const slice = legacyDocIdsToDelete.slice(i, i + 300);
+        const wb = writeBatch(db);
+        slice.forEach((docId) => wb.delete(doc(db, 'students', docId)));
+        await wb.commit();
+      }
+
+      legacyStudentsByKey.clear();
+      ownerLegacyDocIdByStudentKey.clear();
+      markLegacyMigrationDone(user.uid);
+      emitMerged();
+    } catch (err) {
+      console.warn('Background legacy student migration deferred:', err);
+    } finally {
+      if (ownerMigrationInFlightUid === user.uid) {
+        ownerMigrationInFlightUid = null;
+      }
+    }
+  };
+
+  const q = query(collection(db, 'studentBatches'), where('ownerId', '==', user.uid));
+  const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
-      const prefix = `${user.uid}_`;
-      const loaded: AdmitCardRecord[] = snapshot.docs.map((d) => {
-        const rawData = d.data() as Record<string, unknown>;
-        if (rawData.createdAt instanceof Timestamp) {
-          studentCreatedAtCache.set(d.id, rawData.createdAt);
+      if (!active) return;
+      const nextMap = new Map<string, BatchStateDoc>();
+      batchStudentsByKey.clear();
+
+      snapshot.docs.forEach((d) => {
+        const parsed = parseBatchDocSnapshot(d.id, d.data() as Record<string, unknown>);
+        nextMap.set(d.id, parsed);
+        knownExistingDocPaths.add(`studentBatches/${d.id}`);
+        for (const [sKey, entry] of Object.entries(parsed.students)) {
+          batchStudentsByKey.set(
+            sKey,
+            mapCompactEntryToAdmitCardRecord(sKey, entry, user.uid, d.id, false)
+          );
         }
-        return mapFirestoreDocToAdmitCardRecord(d.id, rawData, prefix);
       });
-      loaded.sort((a, b) => a.serialNo - b.serialNo);
-      onData(loaded.map((r, i) => ({ ...r, serialNo: i + 1 })));
+
+      ownerBatchesMap = nextMap;
+      ownerBatchesUid = user.uid;
+      ownerBatchesLoaded = true;
+      emitMerged();
+
+      if (!initialBatchSnapshotSeen) {
+        initialBatchSnapshotSeen = true;
+        void runLegacyMigrationIfNeeded();
+      }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'students');
+      handleFirestoreError(error, OperationType.LIST, 'studentBatches');
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }
 
 /**
@@ -614,35 +997,21 @@ export async function saveTeacherAssignmentInFirestore(
     active: Boolean(input.active),
   };
 
-  let exists = false;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
-
-  if (exists) {
-    try {
-      const { ownerId: _omitOwner, ...updateFields } = payload;
-      await updateDoc(docRef, {
-        ...updateFields,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  } else {
-    try {
-      await setDoc(docRef, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
-  }
+  const { ownerId: _omitOwner, ...updateFields } = payload;
+  await upsertWithoutPreRead(
+    docRef,
+    path,
+    {
+      ...updateFields,
+      updatedAt: serverTimestamp(),
+    },
+    {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    { forceCreate: !input.id }
+  );
 
   return { id: docId, ...payload };
 }
@@ -664,9 +1033,8 @@ export async function deleteTeacherAssignmentFromFirestore(assignmentId: string)
 }
 
 /**
- * Admin: Synchronizes `assignedTeacherEmails` and `assignedClerkEmails` on all owner student documents in Firestore
- * whenever teacher or clerk assignments are created, edited, paused, or removed.
- * Queries existing docs first so `createdAt` is preserved and legacy docs are cleanly normalized.
+ * Admin (Phase 2): Synchronizes `assignedTeacherEmails` and `assignedClerkEmails` directly
+ * inside chunked `/studentBatches` documents — ZERO Firestore reads and only dirty chunks written!
  */
 export async function syncTeacherAccessToOwnerStudents(
   records: AdmitCardRecord[],
@@ -676,122 +1044,69 @@ export async function syncTeacherAccessToOwnerStudents(
   const currentUser = auth.currentUser;
   if (!currentUser || records.length === 0) return 0;
 
-  // Fetch existing owner docs once to know exact doc presence and original valid Timestamp createdAt
-  const existingMetaById = new Map<
-    string,
-    {
-      createdAt: Timestamp | null;
-      existingEmails: string[];
-      existingClerkEmails: string[];
-      rawKeys: string[];
-    }
-  >();
-  try {
-    const q = query(collection(db, 'students'), where('ownerId', '==', currentUser.uid));
-    const snap = await getDocs(q);
-    snap.docs.forEach((d) => {
-      const data = d.data();
-      const rawCreatedAt = data.createdAt;
-      existingMetaById.set(d.id, {
-        createdAt: rawCreatedAt instanceof Timestamp ? rawCreatedAt : null,
-        existingEmails: Array.isArray(data.assignedTeacherEmails)
-          ? data.assignedTeacherEmails.map((e: unknown) => String(e).toLowerCase())
-          : [],
-        existingClerkEmails: Array.isArray(data.assignedClerkEmails)
-          ? data.assignedClerkEmails.map((e: unknown) => String(e).toLowerCase())
-          : [],
-        rawKeys: Object.keys(data),
-      });
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, 'students');
-  }
+  await ensureOwnerBatchesHydrated(currentUser.uid);
 
-  interface PendingSyncWrite {
-    docId: string;
-    payload: Record<string, unknown>;
-  }
-
-  const pendingWrites: PendingSyncWrite[] = [];
-  const seenDocIds = new Set<string>();
+  const changedItems: UpsertBatchInputItem[] = [];
+  const seenKeys = new Set<string>();
 
   for (const rec of records) {
-    const rawDocId = rec.firestoreDocId || sanitizeDocId(`${currentUser.uid}_${rec.id}`);
-    const docId = /^[a-zA-Z0-9_-]{1,256}$/.test(rawDocId) ? rawDocId : sanitizeDocId(rawDocId);
-    if (seenDocIds.has(docId)) continue;
-    seenDocIds.add(docId);
+    const studentKey = sanitizeBatchKey(rec.id);
+    if (seenKeys.has(studentKey)) continue;
+    seenKeys.add(studentKey);
 
-    const existingMeta = existingMetaById.get(docId);
     const targetEmails = computeAssignedTeacherEmailsForStudent(rec, assignments);
     const targetClerkEmails = clerkAssignments
       ? computeAssignedClerkEmailsForStudent(rec, clerkAssignments)
-      : existingMeta?.existingClerkEmails || rec.assignedClerkEmails || [];
+      : rec.assignedClerkEmails || [];
 
-    const currentEmailsSorted = (existingMeta?.existingEmails || []).slice().sort().join(',');
+    // Locate existing student inside ownerBatchesMap to check whether permissions actually changed
+    let existingEntry: CompactStudentMapEntry | null = null;
+    for (const batch of ownerBatchesMap.values()) {
+      if (batch.students[studentKey]) {
+        existingEntry = batch.students[studentKey];
+        break;
+      }
+    }
+
+    const currentEmailsSorted = (existingEntry?.assignedTeacherEmails || rec.assignedTeacherEmails || [])
+      .slice()
+      .sort()
+      .join(',');
     const nextEmailsSorted = targetEmails.slice().sort().join(',');
-    const currentClerkSorted = (existingMeta?.existingClerkEmails || []).slice().sort().join(',');
+    const currentClerkSorted = (existingEntry?.assignedClerkEmails || rec.assignedClerkEmails || [])
+      .slice()
+      .sort()
+      .join(',');
     const nextClerkSorted = targetClerkEmails.slice().sort().join(',');
 
     if (
-      existingMeta &&
+      existingEntry &&
       currentEmailsSorted === nextEmailsSorted &&
       currentClerkSorted === nextClerkSorted
     ) {
       continue;
     }
 
-    const basePayload = buildStudentFirestorePayload(
-      rec,
-      currentUser.uid,
-      targetEmails,
-      targetClerkEmails
-    );
-    pendingWrites.push({
-      docId,
-      payload: {
-        ...basePayload,
-        createdAt: existingMeta?.createdAt || serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
+    const built = buildCompactStudentEntry(rec, currentUser.uid, targetEmails, targetClerkEmails);
+    changedItems.push({
+      studentKey: built.studentKey,
+      schoolCode: built.entry.schoolCode || built.entry.rollCode || '',
+      examType: built.entry.examType,
+      entry: built.entry,
     });
   }
 
-  let updatedCount = 0;
-  const CHUNK_SIZE = 300;
+  if (changedItems.length === 0) return 0;
 
-  for (let i = 0; i < pendingWrites.length; i += CHUNK_SIZE) {
-    const slice = pendingWrites.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const item of slice) {
-      batch.set(doc(db, 'students', item.docId), item.payload);
-    }
+  const plan = planUpsertIntoBatches(ownerBatchesMap, currentUser.uid, changedItems);
+  await commitBatchPlanToFirestore(
+    currentUser.uid,
+    plan.nextBatches,
+    plan.dirtyBatchIds,
+    plan.deletedBatchIds
+  );
 
-    try {
-      await batch.commit();
-      updatedCount += slice.length;
-    } catch {
-      // Fallback to individual writes so one malformed legacy doc never blocks syncing all other students
-      let firstErr: unknown = null;
-      let firstFailPath = 'students';
-      for (const item of slice) {
-        try {
-          await setDoc(doc(db, 'students', item.docId), item.payload);
-          updatedCount += 1;
-        } catch (docErr) {
-          if (!firstErr) {
-            firstErr = docErr;
-            firstFailPath = `students/${item.docId}`;
-          }
-          console.error(`Failed syncing student doc ${item.docId}:`, docErr);
-        }
-      }
-      if (firstErr && updatedCount === 0) {
-        handleFirestoreError(firstErr, OperationType.UPDATE, firstFailPath);
-      }
-    }
-  }
-
-  return updatedCount;
+  return changedItems.length;
 }
 
 /**
@@ -849,7 +1164,8 @@ export function subscribeToMyTeacherAssignments(
 }
 
 /**
- * Teacher: Real-time subscription to ONLY the students where this teacher's email is authorized.
+ * Teacher (Phase 2): Real-time subscription to chunked `/studentBatches` (1–3 reads for hundreds of students!)
+ * with seamless one-time dual-read fallback on legacy `/students` if an Admin hasn't migrated yet.
  */
 export function subscribeToTeacherAssignedStudents(
   user: User,
@@ -862,25 +1178,178 @@ export function subscribeToTeacherAssignedStudents(
     return () => {};
   }
 
+  let active = true;
+  const fromBatches = new Map<string, AdmitCardRecord>();
+  const fromLegacy = new Map<string, AdmitCardRecord>();
+
+  const emitMerged = () => {
+    if (!active) return;
+    const merged = new Map<string, AdmitCardRecord>();
+    for (const [k, v] of fromLegacy.entries()) {
+      merged.set(k, v);
+    }
+    for (const [k, v] of fromBatches.entries()) {
+      merged.set(k, v);
+    }
+    const loaded = Array.from(merged.values());
+    loaded.sort((a, b) => a.serialNo - b.serialNo);
+    onData(loaded);
+  };
+
+  // One-time legacy fallback read (returns 0 docs once Admin has logged in and migrated)
+  void getDocs(
+    query(collection(db, 'students'), where('assignedTeacherEmails', 'array-contains', email))
+  )
+    .then((snap) => {
+      if (!active || snap.empty) return;
+      snap.docs.forEach((d) => {
+        const rec = mapFirestoreDocToAdmitCardRecord(d.id, d.data() as Record<string, unknown>);
+        const dedupeKey = `${rec.ownerId || ''}:${sanitizeBatchKey(
+          rec.ownerId && d.id.startsWith(`${rec.ownerId}_`) ? d.id.slice(rec.ownerId.length + 1) : rec.id
+        )}`;
+        fromLegacy.set(dedupeKey, rec);
+      });
+      emitMerged();
+    })
+    .catch(() => {
+      // Legacy fallback is best-effort
+    });
+
   const q = query(
-    collection(db, 'students'),
+    collection(db, 'studentBatches'),
     where('assignedTeacherEmails', 'array-contains', email)
   );
-  return onSnapshot(
+  const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
-      const loaded = snapshot.docs.map((d) =>
-        mapFirestoreDocToAdmitCardRecord(d.id, d.data() as Record<string, unknown>)
-      );
-      loaded.sort((a, b) => a.serialNo - b.serialNo);
-      onData(loaded);
+      if (!active) return;
+      fromBatches.clear();
+      snapshot.docs.forEach((d) => {
+        const parsed = parseBatchDocSnapshot(d.id, d.data() as Record<string, unknown>);
+        for (const [sKey, entry] of Object.entries(parsed.students)) {
+          if (!entry.assignedTeacherEmails.includes(email)) continue;
+          const rec = mapCompactEntryToAdmitCardRecord(sKey, entry, parsed.ownerId, d.id, true);
+          const dedupeKey = `${parsed.ownerId}:${sKey}`;
+          fromBatches.set(dedupeKey, rec);
+        }
+      });
+      emitMerged();
     },
     (error) => {
       const msg = error instanceof Error ? error.message : String(error);
       if (onError) onError(msg);
-      handleFirestoreError(error, OperationType.LIST, 'students');
+      handleFirestoreError(error, OperationType.LIST, 'studentBatches');
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
+}
+
+/**
+ * Teacher (Tier-2, Phase 2): Batches marks updates for 1 or N students into ONE dot-notation `updateDoc`
+ * per `/studentBatches` document (so saving 50 students = 1 write, with zero concurrent overwrite conflict!).
+ * Automatically supports legacy `/students` docs via `writeBatch` if `batchDocId` is not present.
+ */
+export async function batchUpdateStudentMarksAsTeacher(
+  updates: Array<{ record: AdmitCardRecord; teacherEnteredSlots?: string[] }>
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in with Google to save marks.');
+  }
+  if (updates.length === 0) return;
+
+  const byBatchId = new Map<
+    string,
+    Array<{
+      studentKey: string;
+      interSentUp: InterSentUpMarks;
+      matricSentUp: MatricSentUpMarks;
+      teacherEnteredSlots: string[];
+    }>
+  >();
+  const legacyUpdates: Array<{
+    docId: string;
+    interSentUp: InterSentUpMarks;
+    matricSentUp: MatricSentUpMarks;
+    teacherEnteredSlots: string[];
+  }> = [];
+
+  for (const item of updates) {
+    const rec = item.record;
+    const sanitizedSlots = Array.from(
+      new Set(
+        (item.teacherEnteredSlots ?? rec.teacherEnteredSlots ?? [])
+          .map((s) => clampStr(s, 40).toLowerCase())
+          .filter((s) => s.length >= 1)
+      )
+    ).slice(0, 25);
+
+    const interSentUp = sanitizeInterSentUpForFirestore(rec);
+    const matricSentUp = sanitizeMatricSentUpForFirestore(rec);
+
+    if (rec.batchDocId) {
+      const studentKey = sanitizeBatchKey(rec.id);
+      const bucket = byBatchId.get(rec.batchDocId) || [];
+      bucket.push({
+        studentKey,
+        interSentUp,
+        matricSentUp,
+        teacherEnteredSlots: sanitizedSlots,
+      });
+      byBatchId.set(rec.batchDocId, bucket);
+    } else if (rec.firestoreDocId) {
+      legacyUpdates.push({
+        docId: rec.firestoreDocId,
+        interSentUp,
+        matricSentUp,
+        teacherEnteredSlots: sanitizedSlots,
+      });
+    } else {
+      throw new Error('Student cloud document reference is missing.');
+    }
+  }
+
+  // Commit chunked batch dot-notation updates (1 write per chunk doc!)
+  for (const [batchDocId, items] of byBatchId.entries()) {
+    const path = `studentBatches/${batchDocId}`;
+    const docRef = doc(db, 'studentBatches', batchDocId);
+    const updatePayload: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    for (const item of items) {
+      updatePayload[`students.${item.studentKey}.interSentUp`] = item.interSentUp;
+      updatePayload[`students.${item.studentKey}.matricSentUp`] = item.matricSentUp;
+      updatePayload[`students.${item.studentKey}.teacherEnteredSlots`] = item.teacherEnteredSlots;
+    }
+    try {
+      await updateDoc(docRef, updatePayload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  // Commit any legacy /students updates in batches
+  for (let i = 0; i < legacyUpdates.length; i += 300) {
+    const slice = legacyUpdates.slice(i, i + 300);
+    const wb = writeBatch(db);
+    for (const item of slice) {
+      wb.update(doc(db, 'students', item.docId), {
+        interSentUp: item.interSentUp,
+        matricSentUp: item.matricSentUp,
+        teacherEnteredSlots: item.teacherEnteredSlots,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await wb.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, 'students');
+    }
+  }
 }
 
 /**
@@ -891,35 +1360,7 @@ export async function updateStudentMarksAsTeacher(
   record: AdmitCardRecord,
   teacherEnteredSlots?: string[]
 ): Promise<void> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    throw new Error('Please sign in with Google to save marks.');
-  }
-  const docId = record.firestoreDocId;
-  if (!docId) {
-    throw new Error('Student cloud document reference is missing.');
-  }
-
-  const sanitizedSlots = Array.from(
-    new Set(
-      (teacherEnteredSlots ?? record.teacherEnteredSlots ?? [])
-        .map((s) => clampStr(s, 40).toLowerCase())
-        .filter((s) => s.length >= 1)
-    )
-  ).slice(0, 25);
-
-  const path = `students/${docId}`;
-  const docRef = doc(db, 'students', docId);
-  try {
-    await updateDoc(docRef, {
-      interSentUp: sanitizeInterSentUpForFirestore(record),
-      matricSentUp: sanitizeMatricSentUpForFirestore(record),
-      teacherEnteredSlots: sanitizedSlots,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await batchUpdateStudentMarksAsTeacher([{ record, teacherEnteredSlots }]);
 }
 
 /**
@@ -984,35 +1425,21 @@ export async function saveClerkAssignmentInFirestore(
     active: Boolean(input.active),
   };
 
-  let exists = false;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
-
-  if (exists) {
-    try {
-      const { ownerId: _omitOwner, ...updateFields } = payload;
-      await updateDoc(docRef, {
-        ...updateFields,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  } else {
-    try {
-      await setDoc(docRef, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
-  }
+  const { ownerId: _omitOwner, ...updateFields } = payload;
+  await upsertWithoutPreRead(
+    docRef,
+    path,
+    {
+      ...updateFields,
+      updatedAt: serverTimestamp(),
+    },
+    {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    { forceCreate: !input.id }
+  );
 
   return { id: docId, ...payload };
 }
@@ -1090,7 +1517,8 @@ export function subscribeToMyClerkAssignments(
 }
 
 /**
- * Clerk (Read-Only): Real-time subscription to ONLY the students where this clerk's email is authorized.
+ * Clerk (Read-Only, Phase 2): Real-time subscription to chunked `/studentBatches` (1–3 reads for hundreds of students!)
+ * with seamless one-time dual-read fallback on legacy `/students` if an Admin hasn't migrated yet.
  */
 export function subscribeToClerkAssignedStudents(
   user: User,
@@ -1103,25 +1531,73 @@ export function subscribeToClerkAssignedStudents(
     return () => {};
   }
 
+  let active = true;
+  const fromBatches = new Map<string, AdmitCardRecord>();
+  const fromLegacy = new Map<string, AdmitCardRecord>();
+
+  const emitMerged = () => {
+    if (!active) return;
+    const merged = new Map<string, AdmitCardRecord>();
+    for (const [k, v] of fromLegacy.entries()) {
+      merged.set(k, v);
+    }
+    for (const [k, v] of fromBatches.entries()) {
+      merged.set(k, v);
+    }
+    const loaded = Array.from(merged.values());
+    loaded.sort((a, b) => a.serialNo - b.serialNo);
+    onData(loaded);
+  };
+
+  void getDocs(
+    query(collection(db, 'students'), where('assignedClerkEmails', 'array-contains', email))
+  )
+    .then((snap) => {
+      if (!active || snap.empty) return;
+      snap.docs.forEach((d) => {
+        const rec = mapFirestoreDocToAdmitCardRecord(d.id, d.data() as Record<string, unknown>);
+        const dedupeKey = `${rec.ownerId || ''}:${sanitizeBatchKey(
+          rec.ownerId && d.id.startsWith(`${rec.ownerId}_`) ? d.id.slice(rec.ownerId.length + 1) : rec.id
+        )}`;
+        fromLegacy.set(dedupeKey, rec);
+      });
+      emitMerged();
+    })
+    .catch(() => {
+      // Legacy fallback is best-effort
+    });
+
   const q = query(
-    collection(db, 'students'),
+    collection(db, 'studentBatches'),
     where('assignedClerkEmails', 'array-contains', email)
   );
-  return onSnapshot(
+  const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
-      const loaded = snapshot.docs.map((d) =>
-        mapFirestoreDocToAdmitCardRecord(d.id, d.data() as Record<string, unknown>)
-      );
-      loaded.sort((a, b) => a.serialNo - b.serialNo);
-      onData(loaded);
+      if (!active) return;
+      fromBatches.clear();
+      snapshot.docs.forEach((d) => {
+        const parsed = parseBatchDocSnapshot(d.id, d.data() as Record<string, unknown>);
+        for (const [sKey, entry] of Object.entries(parsed.students)) {
+          if (!entry.assignedClerkEmails.includes(email)) continue;
+          const rec = mapCompactEntryToAdmitCardRecord(sKey, entry, parsed.ownerId, d.id, true);
+          const dedupeKey = `${parsed.ownerId}:${sKey}`;
+          fromBatches.set(dedupeKey, rec);
+        }
+      });
+      emitMerged();
     },
     (error) => {
       const msg = error instanceof Error ? error.message : String(error);
       if (onError) onError(msg);
-      handleFirestoreError(error, OperationType.LIST, 'students');
+      handleFirestoreError(error, OperationType.LIST, 'studentBatches');
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }
 
 export const SUPER_ADMIN_EMAIL = 'nehajha.gyanora@gmail.com';
@@ -1208,29 +1684,85 @@ function formatFirestoreTimestamp(ts: unknown): string | undefined {
   return undefined;
 }
 
+let globalFlagsCache: {
+  flags: AdminFeatureFlags;
+  updatedAt?: string;
+  fetchedAt: number;
+} | null = null;
+
+const myAdminOverrideCache = new Map<
+  string,
+  { data: AdminFeatureOverrideRecord | null; fetchedAt: number }
+>();
+
 export function subscribeToGlobalFeatureFlags(
   onData: (flags: AdminFeatureFlags, updatedAt?: string) => void,
   onError?: (message: string) => void
 ): () => void {
   const docRef = doc(db, 'appFeatureConfig', 'global');
-  return onSnapshot(
-    docRef,
-    (snap) => {
+
+  // Keep live snapshot only for Super Admin; Admin & Clerk use 5-minute TTL cached getDoc (1 read/session)
+  if (isSuperAdminUserEmail(auth.currentUser?.email)) {
+    return onSnapshot(
+      docRef,
+      (snap) => {
+        if (!snap.exists()) {
+          globalFlagsCache = { flags: { ...DEFAULT_ADMIN_FEATURE_FLAGS }, fetchedAt: Date.now() };
+          onData({ ...DEFAULT_ADMIN_FEATURE_FLAGS }, undefined);
+          return;
+        }
+        knownExistingDocPaths.add('appFeatureConfig/global');
+        const data = snap.data() as Record<string, unknown>;
+        const parsed = parseFeatureFlagsData(data);
+        const updatedAt = formatFirestoreTimestamp(data.updatedAt);
+        globalFlagsCache = { flags: parsed, updatedAt, fetchedAt: Date.now() };
+        onData(parsed, updatedAt);
+      },
+      (error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (onError) onError(msg);
+        if (auth.currentUser) {
+          handleFirestoreError(error, OperationType.GET, 'appFeatureConfig/global');
+        }
+      }
+    );
+  }
+
+  let active = true;
+  if (globalFlagsCache && Date.now() - globalFlagsCache.fetchedAt < CONFIG_CACHE_TTL_MS) {
+    onData({ ...globalFlagsCache.flags }, globalFlagsCache.updatedAt);
+    return () => {
+      active = false;
+    };
+  }
+
+  void getDoc(docRef)
+    .then((snap) => {
+      if (!active) return;
       if (!snap.exists()) {
+        globalFlagsCache = { flags: { ...DEFAULT_ADMIN_FEATURE_FLAGS }, fetchedAt: Date.now() };
         onData({ ...DEFAULT_ADMIN_FEATURE_FLAGS }, undefined);
         return;
       }
+      knownExistingDocPaths.add('appFeatureConfig/global');
       const data = snap.data() as Record<string, unknown>;
-      onData(parseFeatureFlagsData(data), formatFirestoreTimestamp(data.updatedAt));
-    },
-    (error) => {
+      const parsed = parseFeatureFlagsData(data);
+      const updatedAt = formatFirestoreTimestamp(data.updatedAt);
+      globalFlagsCache = { flags: parsed, updatedAt, fetchedAt: Date.now() };
+      onData(parsed, updatedAt);
+    })
+    .catch((error) => {
+      if (!active) return;
       const msg = error instanceof Error ? error.message : String(error);
       if (onError) onError(msg);
       if (auth.currentUser) {
-        handleFirestoreError(error, OperationType.GET, 'appFeatureConfig/global');
+        console.warn('Global feature flags fetch warning:', msg);
       }
-    }
-  );
+    });
+
+  return () => {
+    active = false;
+  };
 }
 
 export async function saveGlobalFeatureFlags(flags: AdminFeatureFlags): Promise<void> {
@@ -1254,27 +1786,8 @@ export async function saveGlobalFeatureFlags(flags: AdminFeatureFlags): Promise<
     updatedAt: serverTimestamp(),
   };
 
-  let exists = false;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
-
-  if (exists) {
-    try {
-      await updateDoc(docRef, payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  } else {
-    try {
-      await setDoc(docRef, payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
-  }
+  await upsertWithoutPreRead(docRef, path, payload, payload);
+  globalFlagsCache = { flags: { ...flags }, fetchedAt: Date.now() };
 }
 
 export function subscribeToMyAdminFeatureOverride(
@@ -1286,30 +1799,46 @@ export function subscribeToMyAdminFeatureOverride(
     onData(null);
     return () => {};
   }
-  const q = query(collection(db, 'adminFeatureOverrides'), where('adminEmail', '==', email));
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      if (snapshot.empty) {
+
+  let active = true;
+  const cached = myAdminOverrideCache.get(email);
+  if (cached && Date.now() - cached.fetchedAt < CONFIG_CACHE_TTL_MS) {
+    onData(cached.data);
+    return () => {
+      active = false;
+    };
+  }
+
+  const docId = emailToOverrideDocId(email);
+  const docRef = doc(db, 'adminFeatureOverrides', docId);
+  void getDoc(docRef)
+    .then((snap) => {
+      if (!active) return;
+      if (!snap.exists()) {
+        myAdminOverrideCache.set(email, { data: null, fetchedAt: Date.now() });
         onData(null);
         return;
       }
-      const d = snapshot.docs[0];
-      const data = d.data() as Record<string, unknown>;
-      onData({
-        id: d.id,
+      knownExistingDocPaths.add(`adminFeatureOverrides/${snap.id}`);
+      const data = snap.data() as Record<string, unknown>;
+      const record: AdminFeatureOverrideRecord = {
+        id: snap.id,
         adminEmail: String(data.adminEmail || email).toLowerCase(),
         note: String(data.note || ''),
         ...parseFeatureFlagsData(data),
         updatedAt: formatFirestoreTimestamp(data.updatedAt),
-      });
-    },
-    (error) => {
-      if (auth.currentUser) {
-        handleFirestoreError(error, OperationType.LIST, 'adminFeatureOverrides');
-      }
-    }
-  );
+      };
+      myAdminOverrideCache.set(email, { data: record, fetchedAt: Date.now() });
+      onData(record);
+    })
+    .catch((error) => {
+      if (!active) return;
+      console.warn('Admin feature override fetch warning:', error);
+    });
+
+  return () => {
+    active = false;
+  };
 }
 
 export function subscribeToAllAdminFeatureOverrides(
@@ -1374,31 +1903,12 @@ export async function saveAdminFeatureOverride(
     updatedAt: serverTimestamp(),
   };
 
-  let exists = false;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
-
-  if (exists) {
-    try {
-      await updateDoc(docRef, mutableFields);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  } else {
-    try {
-      await setDoc(docRef, {
-        adminEmail: cleanEmail,
-        ...mutableFields,
-        createdAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
-  }
+  await upsertWithoutPreRead(docRef, path, mutableFields, {
+    adminEmail: cleanEmail,
+    ...mutableFields,
+    createdAt: serverTimestamp(),
+  });
+  myAdminOverrideCache.delete(cleanEmail);
 }
 
 export async function deleteAdminFeatureOverride(overrideDocId: string): Promise<void> {
@@ -1410,6 +1920,8 @@ export async function deleteAdminFeatureOverride(overrideDocId: string): Promise
   const path = `adminFeatureOverrides/${cleanId}`;
   try {
     await deleteDoc(doc(db, 'adminFeatureOverrides', cleanId));
+    knownExistingDocPaths.delete(path);
+    myAdminOverrideCache.clear();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1418,41 +1930,46 @@ export async function deleteAdminFeatureOverride(overrideDocId: string): Promise
 export async function registerAdminAccountLogin(user: User): Promise<void> {
   const cleanEmail = clampStr(user.email || '', 160).toLowerCase();
   if (!cleanEmail || !user.uid) return;
+
+  // Phase 1 Quota Guard: Only sync admin login timestamp once per browser session (0 reads/writes on refresh)
+  const sessionKey = `bseb_admin_login_synced_${user.uid}`;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage.getItem(sessionKey) === '1') {
+      return;
+    }
+  } catch {
+    // ignore storage errors
+  }
+
   const docId = sanitizeDocId(user.uid);
   const path = `adminAccounts/${docId}`;
   const docRef = doc(db, 'adminAccounts', docId);
   const displayName = clampStr(user.displayName || cleanEmail.split('@')[0] || 'School Admin', 120);
 
-  let exists = false;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
+  await upsertWithoutPreRead(
+    docRef,
+    path,
+    {
+      email: cleanEmail,
+      displayName,
+      lastLoginAt: serverTimestamp(),
+    },
+    {
+      uid: clampStr(user.uid, 128),
+      email: cleanEmail,
+      displayName,
+      createdAt: serverTimestamp(),
+      lastLoginAt: serverTimestamp(),
+    },
+    { silent: true }
+  );
 
-  if (exists) {
-    try {
-      await updateDoc(docRef, {
-        email: cleanEmail,
-        displayName,
-        lastLoginAt: serverTimestamp(),
-      });
-    } catch (error) {
-      console.warn('Admin login timestamp update skipped:', error);
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem(sessionKey, '1');
     }
-  } else {
-    try {
-      await setDoc(docRef, {
-        uid: clampStr(user.uid, 128),
-        email: cleanEmail,
-        displayName,
-        createdAt: serverTimestamp(),
-        lastLoginAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -1633,15 +2150,19 @@ export async function upsertAdminSchoolRegistryEntries(
 
   for (const [code, bucket] of byCode.entries()) {
     const docId = sanitizeDocId(`${user.uid}_${code}`);
+    const path = `schoolRegistry/${docId}`;
     const docRef = doc(db, 'schoolRegistry', docId);
-    const classesList = Array.from(bucket.classes).slice(0, 2);
+    const classesList = Array.from(bucket.classes).sort().slice(0, 2);
 
-    let exists = false;
+    // Phase 1 Quota Guard: Skip write entirely if school counts/name haven't changed in this browser session
+    const codeFp = `${bucket.schoolName}|${bucket.studentCount}|${bucket.teacherEmails.size}|${bucket.clerkEmails.size}|${classesList.join(',')}`;
+    const fpSessionKey = `bseb_school_reg_fp_${docId}`;
     try {
-      const snap = await getDoc(docRef);
-      exists = snap.exists();
+      if (typeof window !== 'undefined' && window.sessionStorage.getItem(fpSessionKey) === codeFp) {
+        continue;
+      }
     } catch {
-      exists = false;
+      // ignore storage errors
     }
 
     const mutableFields = {
@@ -1656,15 +2177,24 @@ export async function upsertAdminSchoolRegistryEntries(
     };
 
     try {
-      if (exists) {
-        await updateDoc(docRef, mutableFields);
-      } else {
-        await setDoc(docRef, {
+      await upsertWithoutPreRead(
+        docRef,
+        path,
+        mutableFields,
+        {
           schoolCode: code,
           adminUid: clampStr(user.uid, 128),
           ...mutableFields,
           createdAt: serverTimestamp(),
-        });
+        },
+        { silent: true }
+      );
+      try {
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.setItem(fpSessionKey, codeFp);
+        }
+      } catch {
+        // ignore storage errors
       }
     } catch (error) {
       console.warn(`School registry sync skipped for ${code}:`, error);
@@ -1828,31 +2358,12 @@ export async function saveSchoolFeaturePolicy(
     updatedAt: serverTimestamp(),
   };
 
-  let exists = false;
-  try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
-
-  if (exists) {
-    try {
-      await updateDoc(docRef, mutableFields);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  } else {
-    try {
-      await setDoc(docRef, {
-        schoolCode: code,
-        ...mutableFields,
-        createdAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
-  }
+  await upsertWithoutPreRead(docRef, path, mutableFields, {
+    schoolCode: code,
+    ...mutableFields,
+    createdAt: serverTimestamp(),
+  });
+  schoolPolicyCache.delete(code);
 }
 
 export async function deleteSchoolFeaturePolicy(rawSchoolCode: string): Promise<void> {
@@ -1867,13 +2378,21 @@ export async function deleteSchoolFeaturePolicy(rawSchoolCode: string): Promise<
   const path = `schoolFeaturePolicies/${code}`;
   try {
     await deleteDoc(doc(db, 'schoolFeaturePolicies', code));
+    knownExistingDocPaths.delete(path);
+    schoolPolicyCache.delete(code);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
+const schoolPolicyCache = new Map<
+  string,
+  { data: SchoolFeaturePolicyRecord | null; fetchedAt: number }
+>();
+
 /**
- * Admin & Clerk: Real-time single-doc listeners for each active School Code (no collection list needed).
+ * Admin & Clerk (Phase 1): One-time TTL-cached single-doc reads per active School Code
+ * (eliminates N permanent live onSnapshot listeners and avoids re-reading when switching tabs/filters).
  */
 export function subscribeToSchoolFeaturePoliciesByCodes(
   schoolCodes: string[],
@@ -1888,17 +2407,36 @@ export function subscribeToSchoolFeaturePoliciesByCodes(
     return () => {};
   }
 
+  let active = true;
+  const now = Date.now();
   const state: Record<string, SchoolFeaturePolicyRecord> = {};
-  const emit = () => onData({ ...state });
+  const codesToFetch: string[] = [];
 
-  const unsubscribers = uniqueCodes.map((code) => {
-    const docRef = doc(db, 'schoolFeaturePolicies', code);
-    return onSnapshot(
-      docRef,
-      (snap) => {
+  for (const code of uniqueCodes) {
+    const cached = schoolPolicyCache.get(code);
+    if (cached && now - cached.fetchedAt < CONFIG_CACHE_TTL_MS) {
+      if (cached.data) state[code] = cached.data;
+    } else {
+      codesToFetch.push(code);
+    }
+  }
+
+  // Emit cached entries immediately
+  if (codesToFetch.length === 0) {
+    onData({ ...state });
+    return () => {
+      active = false;
+    };
+  }
+
+  void Promise.all(
+    codesToFetch.map(async (code) => {
+      try {
+        const snap = await getDoc(doc(db, 'schoolFeaturePolicies', code));
         if (snap.exists()) {
+          knownExistingDocPaths.add(`schoolFeaturePolicies/${code}`);
           const data = snap.data() as Record<string, unknown>;
-          state[code] = {
+          const policy: SchoolFeaturePolicyRecord = {
             id: snap.id,
             schoolCode: code,
             schoolName: String(data.schoolName || ''),
@@ -1906,21 +2444,23 @@ export function subscribeToSchoolFeaturePoliciesByCodes(
             ...parseFeatureFlagsData(data),
             updatedAt: formatFirestoreTimestamp(data.updatedAt),
           };
+          schoolPolicyCache.set(code, { data: policy, fetchedAt: Date.now() });
+          state[code] = policy;
         } else {
-          delete state[code];
+          schoolPolicyCache.set(code, { data: null, fetchedAt: Date.now() });
         }
-        emit();
-      },
-      (error) => {
+      } catch (error) {
         if (auth.currentUser) {
-          console.warn(`School feature policy watch failed for ${code}:`, error);
+          console.warn(`School feature policy fetch skipped for ${code}:`, error);
         }
       }
-    );
+    })
+  ).then(() => {
+    if (active) onData({ ...state });
   });
 
   return () => {
-    unsubscribers.forEach((unsub) => unsub());
+    active = false;
   };
 }
 
@@ -1975,19 +2515,37 @@ function sanitizeLetterProfileForFirestore(
   };
 }
 
+const workspaceSettingsCache = new Map<
+  string,
+  { data: CloudWorkspaceSettings | null; fetchedAt: number }
+>();
+
 export function subscribeToUserWorkspaceSettings(
   user: User,
   onData: (settings: CloudWorkspaceSettings | null) => void
 ): () => void {
   const docId = sanitizeDocId(user.uid);
+  const path = `userWorkspaceSettings/${docId}`;
   const docRef = doc(db, 'userWorkspaceSettings', docId);
-  return onSnapshot(
-    docRef,
-    (snap) => {
+
+  let active = true;
+  const cached = workspaceSettingsCache.get(docId);
+  if (cached && Date.now() - cached.fetchedAt < CONFIG_CACHE_TTL_MS) {
+    onData(cached.data);
+    return () => {
+      active = false;
+    };
+  }
+
+  void getDoc(docRef)
+    .then((snap) => {
+      if (!active) return;
       if (!snap.exists()) {
+        workspaceSettingsCache.set(docId, { data: null, fetchedAt: Date.now() });
         onData(null);
         return;
       }
+      knownExistingDocPaths.add(path);
       const data = snap.data() as Record<string, unknown>;
       const rawRules = Array.isArray(data.schoolCodeRules) ? data.schoolCodeRules : [];
       const rulesMap: Record<string, SchoolCodeRule> = {};
@@ -2020,7 +2578,7 @@ export function subscribeToUserWorkspaceSettings(
         }))
         .filter((p) => Boolean(p.matricCode || p.interCode));
 
-      onData({
+      const parsed: CloudWorkspaceSettings = {
         letterPad12th: sanitizeLetterProfileForFirestore(
           data.letterPad12th as Partial<SavedLetterProfile> | undefined,
           DEFAULT_PROFILE_12TH
@@ -2031,12 +2589,17 @@ export function subscribeToUserWorkspaceSettings(
         ),
         schoolCodeRules: rulesMap,
         schoolCodePairs: pairsList,
-      });
-    },
-    (error) => {
-      console.warn('Workspace settings watch skipped:', error);
-    }
-  );
+      };
+      workspaceSettingsCache.set(docId, { data: parsed, fetchedAt: Date.now() });
+      onData(parsed);
+    })
+    .catch((error) => {
+      console.warn('Workspace settings fetch skipped:', error);
+    });
+
+  return () => {
+    active = false;
+  };
 }
 
 export async function saveUserWorkspaceSettings(
@@ -2073,24 +2636,19 @@ export async function saveUserWorkspaceSettings(
     updatedAt: serverTimestamp(),
   };
 
-  let exists = false;
   try {
-    const snap = await getDoc(docRef);
-    exists = snap.exists();
-  } catch {
-    exists = false;
-  }
-
-  try {
-    if (exists) {
-      await updateDoc(docRef, mutableFields);
-    } else {
-      await setDoc(docRef, {
+    await upsertWithoutPreRead(
+      docRef,
+      path,
+      mutableFields,
+      {
         uid: clampStr(currentUser.uid, 128),
         ...mutableFields,
         createdAt: serverTimestamp(),
-      });
-    }
+      },
+      { silent: true }
+    );
+    workspaceSettingsCache.set(docId, { data: settings, fetchedAt: Date.now() });
   } catch (error) {
     console.warn(`Workspace settings cloud sync failed at ${path}:`, error);
   }
@@ -2236,6 +2794,16 @@ export async function signInWithGooglePopup(): Promise<User> {
 }
 
 export async function signOutFromFirebase(): Promise<void> {
+  ownerBatchesUid = null;
+  ownerBatchesLoaded = false;
+  ownerBatchesMap.clear();
+  ownerLegacyDocIdByStudentKey.clear();
+  ownerMigrationInFlightUid = null;
+  knownExistingDocPaths.clear();
+  globalFlagsCache = null;
+  myAdminOverrideCache.clear();
+  schoolPolicyCache.clear();
+  workspaceSettingsCache.clear();
   await signOut(auth);
 }
 

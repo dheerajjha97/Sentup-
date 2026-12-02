@@ -171,6 +171,35 @@
         "updatedAt"
       ]
     },
+    "StudentBatch": {
+      "title": "StudentBatch",
+      "description": "Chunked student batch document grouping up to 100 BSEB student records per School Code + Class to reduce Firestore reads/writes by 95%+",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolCode": { "type": "string", "maxLength": 32 },
+        "examType": { "type": "string", "enum": ["MATRIC (10th)", "INTERMEDIATE (+2)"], "maxLength": 32 },
+        "chunkIndex": { "type": "number" },
+        "studentCount": { "type": "number" },
+        "assignedTeacherEmails": { "type": "array", "description": "Bounded union (max 30) of lowercase teacher emails authorized to update marks for students in this batch" },
+        "assignedClerkEmails": { "type": "array", "description": "Bounded union (max 30) of lowercase clerk emails with strictly read-only print access for students in this batch" },
+        "students": { "type": "object", "description": "Map of sanitized studentKey -> StudentRecord fields (max 120 entries, dynamic 450KB byte guard)" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "schoolCode",
+        "examType",
+        "chunkIndex",
+        "studentCount",
+        "assignedTeacherEmails",
+        "assignedClerkEmails",
+        "students",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "TeacherAssignment": {
       "title": "TeacherAssignment",
       "description": "Maps a teacher Gmail to a School Code, multiple Classes (10th/12th), and multiple Subjects for marks entry",
@@ -456,7 +485,11 @@
   "firestore": {
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/StudentRecord" },
-      "description": "Stores extracted BSEB Admit Card student details, 10th/12th Sent-Up marks, and teacherEnteredSlots scoped to ownerId, authorized assignedTeacherEmails, and read-only assignedClerkEmails."
+      "description": "Legacy per-student collection retained for seamless dual-read and zero-downtime automatic migration into /studentBatches."
+    },
+    "/studentBatches/{batchId}": {
+      "schema": { "$ref": "#/entities/StudentBatch" },
+      "description": "Chunked storage grouping up to 100 students per School Code + Class document (owner-isolated, Tier-2 marks-only teacher updates, strictly read-only clerk access)."
     },
     "/teacherAssignments/{assignmentId}": {
       "schema": { "$ref": "#/entities/TeacherAssignment" },
