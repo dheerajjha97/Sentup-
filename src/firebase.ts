@@ -193,16 +193,7 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-testConnection();
+
 
 const clampStr = (val: unknown, maxLen: number, fallback = ''): string => {
   const s = typeof val === 'string' ? val.trim() : val != null ? String(val).trim() : fallback;
@@ -2149,7 +2140,7 @@ export async function upsertAdminSchoolRegistryEntries(
   }
 
   for (const [code, bucket] of byCode.entries()) {
-    const docId = sanitizeDocId(`${user.uid}_${code}`);
+    const docId = sanitizeDocId(code);
     const path = `schoolRegistry/${docId}`;
     const docRef = doc(db, 'schoolRegistry', docId);
     const classesList = Array.from(bucket.classes).sort().slice(0, 2);
@@ -2209,16 +2200,17 @@ export function subscribeToAllSchoolRegistryEntries(
   return onSnapshot(
     collection(db, 'schoolRegistry'),
     (snapshot) => {
-      const list: SchoolRegistryEntry[] = snapshot.docs.map((d) => {
+      const byCodeMap = new Map<string, SchoolRegistryEntry>();
+      for (const d of snapshot.docs) {
         const data = d.data() as Record<string, unknown>;
         const rawClasses = Array.isArray(data.classes) ? data.classes : [];
         const validClasses: ExamType[] = rawClasses
           .map((c) => String(c))
           .filter((c): c is ExamType => c === 'MATRIC (10th)' || c === 'INTERMEDIATE (+2)');
 
-        return {
+        const entry: SchoolRegistryEntry = {
           id: d.id,
-          schoolCode: normalizePolicySchoolCode(String(data.schoolCode || '')),
+          schoolCode: normalizePolicySchoolCode(String(data.schoolCode || d.id || '')),
           schoolName: String(data.schoolName || ''),
           adminUid: String(data.adminUid || ''),
           adminEmail: String(data.adminEmail || '').toLowerCase(),
@@ -2229,7 +2221,14 @@ export function subscribeToAllSchoolRegistryEntries(
           classes: validClasses,
           updatedAt: formatFirestoreTimestamp(data.updatedAt),
         };
-      });
+        if (!entry.schoolCode) continue;
+
+        const existing = byCodeMap.get(entry.schoolCode);
+        if (!existing || entry.studentCount >= existing.studentCount) {
+          byCodeMap.set(entry.schoolCode, entry);
+        }
+      }
+      const list = Array.from(byCodeMap.values());
       list.sort((a, b) => a.schoolCode.localeCompare(b.schoolCode));
       onData(list);
     },

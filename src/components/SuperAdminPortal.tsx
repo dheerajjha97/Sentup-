@@ -426,12 +426,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
     for (const t of allTeacherAssignments) {
       const entry = ensureSchool(t.schoolCode, t.schoolName);
       if (!entry) continue;
-      if (t.ownerEmail) {
-        const ownerEmail = t.ownerEmail.toLowerCase();
-        if (!entry.adminsMap.has(ownerEmail)) {
-          entry.adminsMap.set(ownerEmail, ownerEmail.split('@')[0]);
-        }
-      }
       entry.teachers.push({
         id: t.id,
         email: (t.teacherEmail || '').toLowerCase(),
@@ -448,12 +442,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
     for (const c of allClerkAssignments) {
       const entry = ensureSchool(c.schoolCode, c.schoolName);
       if (!entry) continue;
-      if (c.ownerEmail) {
-        const ownerEmail = c.ownerEmail.toLowerCase();
-        if (!entry.adminsMap.has(ownerEmail)) {
-          entry.adminsMap.set(ownerEmail, ownerEmail.split('@')[0]);
-        }
-      }
       entry.clerks.push({
         id: c.id,
         email: (c.clerkEmail || '').toLowerCase(),
