@@ -30,12 +30,8 @@ import {
   SlidersHorizontal,
   Edit3,
   X,
-  Activity,
 } from 'lucide-react';
 import {
-  ActivityActionType,
-  ActivityActorRole,
-  ActivityLogRecord,
   AdminAccountRecord,
   AdminFeatureFlags,
   AdminFeatureOverrideRecord,
@@ -44,7 +40,6 @@ import {
   SchoolFeaturePolicyRecord,
   SchoolRegistryEntry,
   User,
-  deleteActivityLogEntry,
   deleteAdminAccountRecord,
   deleteAdminFeatureOverride,
   deleteSchoolFeaturePolicy,
@@ -57,7 +52,6 @@ import {
   setStaffAssignmentActiveAsSuperAdmin,
   signInWithGooglePopup,
   signOutFromFirebase,
-  subscribeToAllActivityLogs,
   subscribeToAllAdminAccounts,
   subscribeToAllAdminFeatureOverrides,
   subscribeToAllClerkAssignmentsForSuperAdmin,
@@ -193,32 +187,11 @@ interface EnrichedAdminSummary {
   override: AdminFeatureOverrideRecord | null;
 }
 
-type SuperAdminTab = 'SCHOOLS' | 'ADMINS' | 'STAFF' | 'ACTIVITY' | 'DEFAULTS';
+type SuperAdminTab = 'SCHOOLS' | 'ADMINS' | 'STAFF' | 'DEFAULTS';
 type SchoolFilterMode = 'ALL' | 'CUSTOM' | 'RESTRICTED';
 type AdminFilterMode = 'ALL' | 'WITH_SCHOOLS' | 'NO_SCHOOLS' | 'OVERRIDES';
 type StaffRoleFilter = 'ALL' | 'TEACHER' | 'CLERK';
-type ActivityRoleFilter = 'ALL' | ActivityActorRole;
 
-const ACTIVITY_ACTION_META: Record<
-  ActivityActionType,
-  { label: string; badgeClass: string }
-> = {
-  LOGIN: { label: 'Login', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' },
-  PDF_UPLOAD: { label: 'PDF Upload', badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
-  STUDENT_ADD: { label: 'Student Add', badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
-  STUDENT_EDIT: { label: 'Student Edit', badgeClass: 'bg-sky-50 text-sky-800 border-sky-200' },
-  STUDENT_DELETE: { label: 'Delete', badgeClass: 'bg-rose-50 text-rose-800 border-rose-200' },
-  BULK_DELETE: { label: 'Bulk Delete', badgeClass: 'bg-rose-100 text-rose-900 border-rose-300' },
-  MARKS_EDIT: { label: 'Marks Edit', badgeClass: 'bg-blue-50 text-blue-800 border-blue-200' },
-  TEACHER_MARKS_SAVE: { label: 'Teacher Marks', badgeClass: 'bg-teal-50 text-teal-800 border-teal-200' },
-  RANDOM_MARKS_RUN: { label: 'Random Marks', badgeClass: 'bg-violet-50 text-violet-800 border-violet-200' },
-  EXCEL_DOWNLOAD: { label: 'Excel Download', badgeClass: 'bg-emerald-50 text-emerald-900 border-emerald-200' },
-  PDF_DOWNLOAD: { label: 'PDF Download', badgeClass: 'bg-amber-50 text-amber-900 border-amber-200' },
-  ZIP_DOWNLOAD: { label: 'ZIP Pack', badgeClass: 'bg-purple-50 text-purple-900 border-purple-200' },
-  STAFF_ASSIGN: { label: 'Staff Access', badgeClass: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
-  SETTINGS_SAVE: { label: 'Settings', badgeClass: 'bg-slate-100 text-slate-800 border-slate-300' },
-  FEATURE_POLICY_UPDATE: { label: 'Policy Change', badgeClass: 'bg-indigo-100 text-indigo-900 border-indigo-300' },
-};
 
 function csvEscape(val: unknown): string {
   const s = String(val ?? '');
@@ -284,12 +257,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
   const [staffRoleFilter, setStaffRoleFilter] = useState<StaffRoleFilter>('ALL');
   const [busyStaffId, setBusyStaffId] = useState<string | null>(null);
 
-  // Tab 4: Live Activity Logs state
-  const [activityLogs, setActivityLogs] = useState<ActivityLogRecord[]>([]);
-  const [activitySearch, setActivitySearch] = useState('');
-  const [activityRoleFilter, setActivityRoleFilter] = useState<ActivityRoleFilter>('ALL');
-  const [busyActivityId, setBusyActivityId] = useState<string | null>(null);
-
   const isAuthorizedSuperAdmin = Boolean(
     firebaseUser && isSuperAdminUserEmail(firebaseUser.email)
   );
@@ -336,12 +303,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
       (err) => setPanelError(err)
     );
 
-    const unsubActivity = subscribeToAllActivityLogs(
-      (list) => setActivityLogs(list),
-      (err) => setPanelError(err),
-      250
-    );
-
     return () => {
       unsubGlobal();
       unsubSchoolPolicies();
@@ -350,7 +311,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
       unsubClerks();
       unsubOverrides();
       unsubAccounts();
-      unsubActivity();
     };
   }, [isAuthorizedSuperAdmin]);
 
@@ -702,21 +662,7 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
     });
   }, [combinedStaff, staffSearch, staffRoleFilter]);
 
-  const filteredActivityLogs = useMemo(() => {
-    const q = activitySearch.trim().toLowerCase();
-    return activityLogs.filter((log) => {
-      if (activityRoleFilter !== 'ALL' && log.actorRole !== activityRoleFilter) return false;
-      if (!q) return true;
-      return (
-        log.actorName.toLowerCase().includes(q) ||
-        log.actorEmail.includes(q) ||
-        log.schoolCode.toLowerCase().includes(q) ||
-        log.action.toLowerCase().includes(q) ||
-        log.details.toLowerCase().includes(q) ||
-        log.examType.toLowerCase().includes(q)
-      );
-    });
-  }, [activityLogs, activitySearch, activityRoleFilter]);
+
 
   const dashboardMetrics = useMemo(() => {
     const customCount = aggregatedSchools.filter((s) => Boolean(s.policy)).length;
@@ -832,52 +778,7 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
     showToast('Logged-in Admins list CSV download ho gaya.');
   };
 
-  const handleExportActivityCsv = () => {
-    const header = [
-      'Timestamp',
-      'Role',
-      'User Name',
-      'User Gmail',
-      'Action',
-      'School Code',
-      'Exam / Class',
-      'Count',
-      'Details',
-    ];
-    const rows = filteredActivityLogs.map((log) => [
-      log.createdAt || '-',
-      log.actorRole,
-      log.actorName,
-      log.actorEmail,
-      log.action,
-      log.schoolCode || '-',
-      log.examType || '-',
-      log.count,
-      log.details,
-    ]);
-    const csv = [header, ...rows].map((r) => r.map(csvEscape).join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `SuperAdmin_Activity_Logs_${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
-    showToast('Activity Logs CSV download ho gaya.');
-  };
 
-  const handleDeleteActivityLog = async (logId: string) => {
-    setBusyActivityId(logId);
-    setPanelError('');
-    try {
-      await deleteActivityLogEntry(logId);
-      showToast('Activity log entry delete ho gayi.');
-    } catch (err: unknown) {
-      setPanelError(err instanceof Error ? err.message : 'Failed to delete activity log.');
-    } finally {
-      setBusyActivityId(null);
-    }
-  };
 
   // School-Code Policy Actions
   const handleAddSchoolPolicy = async (e: React.FormEvent) => {
@@ -1309,7 +1210,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
     { id: 'SCHOOLS', label: 'Schools & Features', count: aggregatedSchools.length, Icon: Building2 },
     { id: 'ADMINS', label: 'Logged-in Admins', count: enrichedAdmins.length, Icon: UserCog },
     { id: 'STAFF', label: 'Teachers & Clerks', count: combinedStaff.length, Icon: Users },
-    { id: 'ACTIVITY', label: 'Activity Logs', count: activityLogs.length, Icon: Activity },
     { id: 'DEFAULTS', label: 'Global Defaults', count: enabledGlobalCount, Icon: Globe },
   ];
 
@@ -1320,8 +1220,6 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
       ? 'Logged-in Admins Directory'
       : activeTab === 'STAFF'
       ? 'Teachers & Print Clerks'
-      : activeTab === 'ACTIVITY'
-      ? 'Live Activity & Audit Logs'
       : 'Global Default Policy';
 
   return (
@@ -1425,17 +1323,7 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
                   <span className="hidden sm:inline">Export Admins</span>
                 </button>
               )}
-              {activeTab === 'ACTIVITY' && (
-                <button
-                  type="button"
-                  onClick={handleExportActivityCsv}
-                  disabled={filteredActivityLogs.length === 0}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Export Logs CSV</span>
-                </button>
-              )}
+
               <button
                 type="button"
                 onClick={onExitToMainPortal}
@@ -2762,173 +2650,7 @@ export const SuperAdminPortal: React.FC<SuperAdminPortalProps> = ({
             </section>
           )}
 
-          {/* ================================================================ */}
-          {/* TAB 5: LIVE ACTIVITY & AUDIT LOGS                                */}
-          {/* ================================================================ */}
-          {activeTab === 'ACTIVITY' && (
-            <section className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="text"
-                    value={activitySearch}
-                    onChange={(e) => setActivitySearch(e.target.value)}
-                    placeholder="Search user name, Gmail, school code, action (PDF, Excel, Marks, Login)..."
-                    className="w-full rounded-lg border border-slate-200 bg-white pl-9 pr-8 py-2 text-xs text-slate-900 focus:border-indigo-600 focus:outline-none"
-                  />
-                  {activitySearch && (
-                    <button
-                      type="button"
-                      onClick={() => setActivitySearch('')}
-                      aria-label="Clear activity search"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
 
-                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto shrink-0">
-                  {(
-                    [
-                      { id: 'ALL', label: `All (${activityLogs.length})` },
-                      { id: 'ADMIN', label: 'Admins' },
-                      { id: 'TEACHER', label: 'Teachers' },
-                      { id: 'CLERK', label: 'Clerks' },
-                      { id: 'SUPER_ADMIN', label: 'Super Admin' },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActivityRoleFilter(tab.id)}
-                      className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                        activityRoleFilter === tab.id
-                          ? 'bg-white text-slate-900 shadow-2xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {filteredActivityLogs.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-2">
-                  <Activity className="mx-auto h-7 w-7 text-slate-400" />
-                  <div className="text-sm font-bold text-slate-800">
-                    {activityLogs.length === 0
-                      ? 'Abhi tak koi Activity Log record nahi hua hai'
-                      : 'Search / filter me koi activity match nahi hui'}
-                  </div>
-                  <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Jaise hi koi Admin, Teacher ya Clerk login karega, PDF upload karega, marks save
-                    karega, random marks chalayega ya Excel/PDF/ZIP download karega, wo live yahan
-                    save aur show hoga.
-                  </p>
-                </div>
-              ) : (
-                <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
-                        <tr>
-                          <th className="py-2.5 px-4 whitespace-nowrap">Time</th>
-                          <th className="py-2.5 px-4 whitespace-nowrap">User &amp; Role</th>
-                          <th className="py-2.5 px-4 whitespace-nowrap">Action</th>
-                          <th className="py-2.5 px-4 whitespace-nowrap">School / Class</th>
-                          <th className="py-2.5 px-4">Details</th>
-                          <th className="py-2.5 px-4 text-right whitespace-nowrap">Remove</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredActivityLogs.map((log) => {
-                          const meta = ACTIVITY_ACTION_META[log.action] || {
-                            label: log.action,
-                            badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
-                          };
-                          return (
-                            <tr key={log.id} className="hover:bg-slate-50/70">
-                              <td className="py-3 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                                {log.createdAt || 'Just now'}
-                              </td>
-                              <td className="py-3 px-4">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="font-semibold text-slate-900">
-                                    {log.actorName || 'User'}
-                                  </span>
-                                  <span
-                                    className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
-                                      log.actorRole === 'SUPER_ADMIN'
-                                        ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                                        : log.actorRole === 'TEACHER'
-                                        ? 'border-teal-200 bg-teal-50 text-teal-800'
-                                        : log.actorRole === 'CLERK'
-                                        ? 'border-amber-200 bg-amber-50 text-amber-800'
-                                        : 'border-slate-200 bg-slate-100 text-slate-700'
-                                    }`}
-                                  >
-                                    {log.actorRole}
-                                  </span>
-                                </div>
-                                <div className="font-mono text-[11px] text-slate-500">
-                                  {log.actorEmail}
-                                </div>
-                              </td>
-                              <td className="py-3 px-4 whitespace-nowrap">
-                                <span
-                                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${meta.badgeClass}`}
-                                >
-                                  {meta.label}
-                                </span>
-                              </td>
-                              <td className="py-3 px-4 whitespace-nowrap">
-                                {log.schoolCode ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToSchoolCode(log.schoolCode)}
-                                    className="font-mono font-bold text-indigo-700 hover:underline cursor-pointer"
-                                  >
-                                    {log.schoolCode}
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-400">—</span>
-                                )}
-                                {log.examType && (
-                                  <div className="text-[11px] text-slate-500">{log.examType}</div>
-                                )}
-                              </td>
-                              <td className="py-3 px-4 text-slate-700 max-w-[340px]">
-                                <div className="leading-snug">{log.details}</div>
-                                {log.count > 0 && (
-                                  <span className="inline-block mt-0.5 font-mono text-[10px] font-semibold text-slate-500">
-                                    Count: {log.count}
-                                  </span>
-                                )}
-                              </td>
-                              <td className="py-3 px-4 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  disabled={busyActivityId === log.id}
-                                  onClick={() => handleDeleteActivityLog(log.id)}
-                                  aria-label="Delete activity log entry"
-                                  className="rounded-lg border border-slate-200 p-1.5 text-slate-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40 cursor-pointer"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </section>
-          )}
         </main>
       </div>
     </div>
