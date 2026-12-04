@@ -18,6 +18,11 @@ import {
   resolveCustomColumnValue,
 } from './marksAndFormat';
 import { deliverGeneratedPdf } from './pdfPreviewBus';
+import {
+  drawTrueUnicodeText,
+  ensureDevanagariPdfReady,
+  isDevanagariPdfReady,
+} from './pdfDevanagariTrueText';
 
 export interface ExcelExportOptions {
   mode?: ExportFormatMode;
@@ -187,46 +192,50 @@ function drawRotated90CellText(
 }
 
 /**
- * Renders a Unicode/Hindi text line onto a crisp high-DPI PNG data URL using the browser's native font engine
- * so that Devanagari headers & footers appear accurately inside jsPDF.
+ * Runs a PDF generator once the HarfBuzz + NotoSansDevanagari true-text engine is ready.
+ * When already preloaded (normal case & inside ZIP capture), executes synchronously.
  */
-function renderUnicodeTextToPngDataUrl(
-  text: string,
+function runWithTrueTextDevanagari(buildPdf: () => void): void {
+  if (isDevanagariPdfReady()) {
+    buildPdf();
+    return;
+  }
+  void ensureDevanagariPdfReady().then(() => {
+    buildPdf();
+  });
+}
+
+/**
+ * Draws a Hindi/Devanagari banner or footer line as 100% true selectable vector PDF text
+ * (zero PNG images), falling back to clean English vector text only if font assets are unavailable.
+ */
+function drawTrueHindiLine(
+  doc: jsPDF,
+  hindiText: string,
+  englishFallback: string,
+  xMm: number,
+  yMm: number,
   options: {
-    widthPx?: number;
-    heightPx?: number;
-    fontSizePx?: number;
+    fontSizePt: number;
     align?: 'left' | 'center' | 'right';
     bold?: boolean;
-  } = {}
-): string | null {
-  if (typeof document === 'undefined') return null;
-  const {
-    widthPx = 1600,
-    heightPx = 48,
-    fontSizePx = 22,
-    align = 'center',
-    bold = true,
-  } = options;
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = widthPx;
-    canvas.height = heightPx;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, widthPx, heightPx);
-    ctx.fillStyle = '#0f172a';
-    ctx.font = `${bold ? '700' : '600'} ${fontSizePx}px "Noto Sans Devanagari", "Mangal", "Nirmala UI", sans-serif`;
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = align;
-    const x =
-      align === 'center' ? widthPx / 2 : align === 'right' ? widthPx - 12 : 12;
-    ctx.fillText(text, x, heightPx / 2);
-    return canvas.toDataURL('image/png');
-  } catch {
-    return null;
+    maxWidthMm?: number;
   }
+): void {
+  if (isDevanagariPdfReady()) {
+    drawTrueUnicodeText(doc, hindiText, xMm, yMm, {
+      fontSizePt: options.fontSizePt,
+      align: options.align || 'left',
+      bold: options.bold !== false,
+      maxWidthMm: options.maxWidthMm,
+      color: [0, 0, 0],
+    });
+    return;
+  }
+  doc.setFont('helvetica', options.bold !== false ? 'bold' : 'normal');
+  doc.setFontSize(options.fontSizePt);
+  doc.setTextColor(0, 0, 0);
+  doc.text(englishFallback, xMm, yMm, { align: options.align || 'left' });
 }
 
 /**
@@ -2067,75 +2076,59 @@ export function exportSentUp12thPdf(
 ): void {
   const { annualYear = '2027', sentUpYear = '2026' } = options;
   if (records.length === 0) return;
-  const orderedRecords = sort12thRecordsByFaculty(records);
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
+  runWithTrueTextDevanagari(() => {
+    const orderedRecords = sort12thRecordsByFaculty(records);
 
-  const schoolCode = orderedRecords[0]?.schoolCode || '31337';
-  const schoolName =
-    orderedRecords[0]?.schoolName || 'UCHCH MADHYAMIK VIDYALAYA BERUA, GAIGHAT, MUZAFFARPUR';
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
 
-  // 0-indexed columns in the 30-column table whose body values are rotated 90 degrees:
-  // Col 1 (#2 Registration No) + Subject Name cols: 4 (#5), 6 (#7), 8 (#9), 12 (#13), 16 (#17), 21 (#22), 25 (#26)
-  const ROTATED_BODY_COLS_12TH = new Set([1, 4, 6, 8, 12, 16, 21, 25]);
+    const schoolCode = orderedRecords[0]?.schoolCode || '31337';
+    const schoolName =
+      orderedRecords[0]?.schoolName || 'UCHCH MADHYAMIK VIDYALAYA BERUA, GAIGHAT, MUZAFFARPUR';
 
-  const hindiSubHeaderPng = renderUnicodeTextToPngDataUrl(
-    `इन्टरमीडिएट वार्षिक परीक्षा, ${annualYear} में सम्मिलित होने वाले नियमित, स्वतन्त्र एवं क्वालिफाईंग कोटि के परीक्षार्थियों के उत्प्रेषण (Sent-up)/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी`,
-    { widthPx: 2200, heightPx: 44, fontSizePx: 23, align: 'center', bold: true }
-  );
-  const hindiFooterPng = renderUnicodeTextToPngDataUrl(
-    '+2 विद्यालय/महाविद्यालय प्रधान का हस्ताक्षर एवं मुहर',
-    { widthPx: 900, heightPx: 40, fontSizePx: 22, align: 'right', bold: true }
-  );
+    // 0-indexed columns in the 30-column table whose body values are rotated 90 degrees:
+    // Col 1 (#2 Registration No) + Subject Name cols: 4 (#5), 6 (#7), 8 (#9), 12 (#13), 16 (#17), 21 (#22), 25 (#26)
+    const ROTATED_BODY_COLS_12TH = new Set([1, 4, 6, 8, 12, 16, 21, 25]);
 
-  const drawPageHeader = () => {
-    doc.setTextColor(0, 0, 0);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12.5);
-    doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 9, { align: 'center' });
+    const hindiSubHeaderText = `इन्टरमीडिएट वार्षिक परीक्षा, ${annualYear} में सम्मिलित होने वाले नियमित, स्वतन्त्र एवं क्वालिफाईंग कोटि के परीक्षार्थियों के उत्प्रेषण (Sent-up)/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी`;
+    const hindiFooterText = '+2 विद्यालय/महाविद्यालय प्रधान का हस्ताक्षर एवं मुहर';
 
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.25);
-    doc.rect(8, 11, 281, 6.5);
-    if (hindiSubHeaderPng) {
-      try {
-        doc.addImage(hindiSubHeaderPng, 'PNG', 12, 11.6, 273, 5.3);
-      } catch {
-        doc.setFontSize(8.5);
-        doc.text(
-          `Intermediate Annual Exam ${annualYear} - Sent-Up / Test Exam ${sentUpYear} Marks Register (Praptank Panji)`,
-          148.5,
-          15.3,
-          { align: 'center' }
-        );
-      }
-    } else {
-      doc.setFontSize(8.5);
-      doc.text(
+    const drawPageHeader = () => {
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12.5);
+      doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 9, { align: 'center' });
+
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(8, 11, 281, 6.5);
+      drawTrueHindiLine(
+        doc,
+        hindiSubHeaderText,
         `Intermediate Annual Exam ${annualYear} - Sent-Up / Test Exam ${sentUpYear} Marks Register (Praptank Panji)`,
         148.5,
         15.3,
-        { align: 'center' }
+        { fontSizePt: 9.2, align: 'center', bold: true, maxWidthMm: 274 }
       );
-    }
 
-    doc.rect(8, 17.5, 281, 5.5);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
-    doc.text('+2 School/College Code :-', 14, 21.3);
-    doc.setFont('helvetica', 'bold');
-    doc.text(String(schoolCode), 58, 21.3);
+      doc.rect(8, 17.5, 281, 5.5);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      doc.text('+2 School/College Code :-', 14, 21.3);
+      doc.setFont('helvetica', 'bold');
+      doc.text(String(schoolCode), 58, 21.3);
 
-    doc.rect(8, 23, 281, 5.5);
-    doc.setFont('helvetica', 'normal');
-    doc.text('+2 School/College Name :-', 14, 26.8);
-    doc.setFont('helvetica', 'bold');
-    doc.text(String(schoolName).toUpperCase(), 58, 26.8);
-  };
+      doc.rect(8, 23, 281, 5.5);
+      doc.setFont('helvetica', 'normal');
+      doc.text('+2 School/College Name :-', 14, 26.8);
+      doc.setFont('helvetica', 'bold');
+      doc.text(String(schoolName).toUpperCase(), 58, 26.8);
+    };
 
   drawPageHeader();
 
@@ -2326,19 +2319,14 @@ export function exportSentUp12thPdf(
       doc.text(`Page ${data.pageNumber} of ${totalPages}`, 148.5, 202, {
         align: 'center',
       });
-      if (hindiFooterPng) {
-        try {
-          doc.addImage(hindiFooterPng, 'PNG', 195, 197.5, 92, 5.5);
-        } catch {
-          doc.text('+2 Principal / Headmaster Signature & Seal', 287, 202, {
-            align: 'right',
-          });
-        }
-      } else {
-        doc.text('+2 Principal / Headmaster Signature & Seal', 287, 202, {
-          align: 'right',
-        });
-      }
+      drawTrueHindiLine(
+        doc,
+        hindiFooterText,
+        '+2 Principal / Headmaster Signature & Seal',
+        288,
+        202,
+        { fontSizePt: 8.8, align: 'right', bold: true }
+      );
     },
   });
 
@@ -2347,6 +2335,7 @@ export function exportSentUp12thPdf(
     `${filenamePrefix}.pdf`,
     '12th Sent-Up Praptank Panji (30-Col)'
   );
+  });
 }
 
 /**
@@ -2362,62 +2351,50 @@ export function exportSentUp10thPdf(
   const { annualYear = '2027', sentUpYear = '2026' } = options;
   if (records.length === 0) return;
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
+  runWithTrueTextDevanagari(() => {
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
 
-  const hindiBanner1Png = renderUnicodeTextToPngDataUrl(
-    `-: वार्षिक माध्यमिक परीक्षा, ${annualYear} में सम्मिलित होने वाले पंजीकृत नियमित एवं स्वतन्त्र कोटि के परीक्षार्थियों के उत्प्रेषण/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी :-`,
-    { widthPx: 2200, heightPx: 42, fontSizePx: 22, align: 'center', bold: true }
-  );
-  const hindiBanner2Png = renderUnicodeTextToPngDataUrl(
-    '(i) उत्प्रेषित (Sent-up) छात्र/छात्राओं के लिए विहित प्रपत्र :-',
-    { widthPx: 1400, heightPx: 40, fontSizePx: 22, align: 'left', bold: true }
-  );
-  const hindiFooter10Png = renderUnicodeTextToPngDataUrl(
-    'विद्यालय प्रधान का हस्ताक्षर व मुहर',
-    { widthPx: 800, heightPx: 40, fontSizePx: 22, align: 'right', bold: true }
-  );
+    const hindiBanner1Text = `-: वार्षिक माध्यमिक परीक्षा, ${annualYear} में सम्मिलित होने वाले पंजीकृत नियमित एवं स्वतन्त्र कोटि के परीक्षार्थियों के उत्प्रेषण/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी :-`;
+    const hindiBanner2Text = '(i) उत्प्रेषित (Sent-up) छात्र/छात्राओं के लिए विहित प्रपत्र :-';
+    const hindiFooter10Text = 'विद्यालय प्रधान का हस्ताक्षर व मुहर';
 
-  const drawPageHeader10 = () => {
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.25);
-    doc.rect(8, 7, 281, 10);
+    const drawPageHeader10 = () => {
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(8, 7, 281, 10);
 
-    doc.setTextColor(0, 0, 0);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 11.2, { align: 'center' });
-    doc.setFontSize(8.5);
-    doc.text(`SENT-UP/TEST EXAM.-${sentUpYear}`, 148.5, 15.5, { align: 'center' });
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 11.2, { align: 'center' });
+      doc.setFontSize(8.5);
+      doc.text(`SENT-UP/TEST EXAM.-${sentUpYear}`, 148.5, 15.5, { align: 'center' });
 
-    doc.rect(8, 17, 281, 5);
-    if (hindiBanner1Png) {
-      try {
-        doc.addImage(hindiBanner1Png, 'PNG', 12, 17.4, 273, 4.2);
-      } catch {
-        doc.setFontSize(7.5);
-        doc.text(
-          `Annual Secondary Examination ${annualYear} - Sent-Up / Test Examination ${sentUpYear} Marks Register (Praptank Panji)`,
-          148.5,
-          20.6,
-          { align: 'center' }
-        );
-      }
-    }
+      doc.rect(8, 17, 281, 5);
+      drawTrueHindiLine(
+        doc,
+        hindiBanner1Text,
+        `Annual Secondary Examination ${annualYear} - Sent-Up / Test Examination ${sentUpYear} Marks Register (Praptank Panji)`,
+        148.5,
+        20.5,
+        { fontSizePt: 8.2, align: 'center', bold: true, maxWidthMm: 275 }
+      );
 
-    doc.rect(8, 22, 281, 5);
-    if (hindiBanner2Png) {
-      try {
-        doc.addImage(hindiBanner2Png, 'PNG', 9, 22.4, 140, 4.2);
-      } catch {
-        doc.setFontSize(7.5);
-        doc.text('(i) Prescribed Format for Sent-Up Candidates :-', 11, 25.5);
-      }
-    }
-  };
+      doc.rect(8, 22, 281, 5);
+      drawTrueHindiLine(
+        doc,
+        hindiBanner2Text,
+        '(i) Prescribed Format for Sent-Up Candidates :-',
+        10.5,
+        25.5,
+        { fontSizePt: 8.2, align: 'left', bold: true, maxWidthMm: 274 }
+      );
+    };
 
   drawPageHeader10();
 
@@ -2560,17 +2537,14 @@ export function exportSentUp10thPdf(
       if (data.pageNumber > 1) {
         drawPageHeader10();
       }
-      if (hindiFooter10Png) {
-        try {
-          doc.addImage(hindiFooter10Png, 'PNG', 202, 198, 84, 5.2);
-        } catch {
-          doc.setFontSize(8);
-          doc.text('Headmaster Signature & Seal', 286, 202, { align: 'right' });
-        }
-      } else {
-        doc.setFontSize(8);
-        doc.text('Headmaster Signature & Seal', 286, 202, { align: 'right' });
-      }
+      drawTrueHindiLine(
+        doc,
+        hindiFooter10Text,
+        'Headmaster Signature & Seal',
+        288,
+        202,
+        { fontSizePt: 8.8, align: 'right', bold: true }
+      );
     },
   });
 
@@ -2579,6 +2553,7 @@ export function exportSentUp10thPdf(
     `${filenamePrefix}.pdf`,
     '10th Sent-Up Praptank Panji (23-Col)'
   );
+  });
 }
 
 /**
@@ -2592,62 +2567,45 @@ export function exportVocational12thPdf(
 ): void {
   const { annualYear = '2027', sentUpYear = '2026' } = options;
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
+  runWithTrueTextDevanagari(() => {
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
 
-  const schoolCode = records[0]?.schoolCode || '31337';
-  const schoolName =
-    records[0]?.schoolName || 'UCHCH MADHYAMIK VIDYALAYA BERUA, GAIGHAT, MUZAFFARPUR';
+    const schoolCode = records[0]?.schoolCode || '31337';
+    const schoolName =
+      records[0]?.schoolName || 'UCHCH MADHYAMIK VIDYALAYA BERUA, GAIGHAT, MUZAFFARPUR';
 
-  // 0-indexed columns in 24-col table whose body values are rotated 90 degrees:
-  // Col 1 (Registration No), Col 4 (Sub-1), Col 6 (Sub-2), Col 8 (Foundation),
-  // Col 10 (Paper 1), Col 14 (Paper 2), Col 19 (Add Sub)
-  const ROTATED_VOC_BODY_COLS = new Set([1, 4, 6, 8, 10, 14, 19]);
+    // 0-indexed columns in 24-col table whose body values are rotated 90 degrees:
+    // Col 1 (Registration No), Col 4 (Sub-1), Col 6 (Sub-2), Col 8 (Foundation),
+    // Col 10 (Paper 1), Col 14 (Paper 2), Col 19 (Add Sub)
+    const ROTATED_VOC_BODY_COLS = new Set([1, 4, 6, 8, 10, 14, 19]);
 
-  const hindiSubHeaderPng = renderUnicodeTextToPngDataUrl(
-    `इन्टरमीडिएट वार्षिक परीक्षा, ${annualYear} में सम्मिलित होने वाले व्यावसायिक पाठ्यक्रम के परीक्षार्थियों के उत्प्रेषण (Sent-up)/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी`,
-    { widthPx: 2200, heightPx: 44, fontSizePx: 23, align: 'center', bold: true }
-  );
-  const hindiFooterPng = renderUnicodeTextToPngDataUrl(
-    '+2 विद्यालय/महाविद्यालय प्रधान का हस्ताक्षर एवं मुहर',
-    { widthPx: 900, heightPx: 40, fontSizePx: 22, align: 'right', bold: true }
-  );
+    const hindiSubHeaderText = `इन्टरमीडिएट वार्षिक परीक्षा, ${annualYear} में सम्मिलित होने वाले व्यावसायिक पाठ्यक्रम के परीक्षार्थियों के उत्प्रेषण (Sent-up)/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी`;
+    const hindiFooterText = '+2 विद्यालय/महाविद्यालय प्रधान का हस्ताक्षर एवं मुहर';
 
-  const drawPageHeader = () => {
-    doc.setTextColor(0, 0, 0);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12.5);
-    doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 9, { align: 'center' });
+    const drawPageHeader = () => {
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12.5);
+      doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 9, { align: 'center' });
 
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.25);
-    doc.rect(8, 11, 281, 6.5);
-    if (hindiSubHeaderPng) {
-      try {
-        doc.addImage(hindiSubHeaderPng, 'PNG', 12, 11.6, 273, 5.3);
-      } catch {
-        doc.setFontSize(8.5);
-        doc.text(
-          `Intermediate Annual Exam ${annualYear} - Sent-Up / Test Exam ${sentUpYear} Vocational Marks Panji`,
-          148.5,
-          15.3,
-          { align: 'center' }
-        );
-      }
-    } else {
-      doc.setFontSize(8.5);
-      doc.text(
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(8, 11, 281, 6.5);
+      drawTrueHindiLine(
+        doc,
+        hindiSubHeaderText,
         `Intermediate Annual Exam ${annualYear} - Sent-Up / Test Exam ${sentUpYear} Vocational Marks Panji`,
         148.5,
         15.3,
-        { align: 'center' }
+        { fontSizePt: 9.2, align: 'center', bold: true, maxWidthMm: 274 }
       );
-    }
 
-    doc.rect(8, 17.5, 281, 5.5);
+      doc.rect(8, 17.5, 281, 5.5);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
     doc.text('+2 School/College Code :-', 14, 21.3);
@@ -2840,19 +2798,14 @@ export function exportVocational12thPdf(
       doc.text(`Page ${data.pageNumber} of ${totalPages}`, 148.5, 202, {
         align: 'center',
       });
-      if (hindiFooterPng) {
-        try {
-          doc.addImage(hindiFooterPng, 'PNG', 195, 197.5, 92, 5.5);
-        } catch {
-          doc.text('+2 Principal / Headmaster Signature & Seal', 287, 202, {
-            align: 'right',
-          });
-        }
-      } else {
-        doc.text('+2 Principal / Headmaster Signature & Seal', 287, 202, {
-          align: 'right',
-        });
-      }
+      drawTrueHindiLine(
+        doc,
+        hindiFooterText,
+        '+2 Principal / Headmaster Signature & Seal',
+        288,
+        202,
+        { fontSizePt: 8.8, align: 'right', bold: true }
+      );
     },
   });
 
@@ -2861,6 +2814,7 @@ export function exportVocational12thPdf(
     `${filenamePrefix}.pdf`,
     '12th Vocational Sent-Up Panji'
   );
+  });
 }
 
 /**
@@ -2874,57 +2828,40 @@ export function exportAbsent12thPdf(
 ): void {
   const { annualYear = '2027', sentUpYear = '2026' } = options;
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
+  runWithTrueTextDevanagari(() => {
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
 
-  const schoolCode = records[0]?.schoolCode || '31337';
-  const schoolName =
-    records[0]?.schoolName || 'UCHCH MADHYAMIK VIDYALAYA BERUA, GAIGHAT, MUZAFFARPUR';
+    const schoolCode = records[0]?.schoolCode || '31337';
+    const schoolName =
+      records[0]?.schoolName || 'UCHCH MADHYAMIK VIDYALAYA BERUA, GAIGHAT, MUZAFFARPUR';
 
-  const hindiSubHeaderPng = renderUnicodeTextToPngDataUrl(
-    `इन्टरमीडिएट वार्षिक परीक्षा, ${annualYear} में सम्मिलित होने वाले उत्प्रेषण (Sent-up)/जाँच परीक्षा, ${sentUpYear} में अनुपस्थित/अनुत्तीर्ण (Non Sent-up) परीक्षार्थियों की सूची`,
-    { widthPx: 2200, heightPx: 44, fontSizePx: 23, align: 'center', bold: true }
-  );
-  const hindiFooterPng = renderUnicodeTextToPngDataUrl(
-    '+2 विद्यालय/महाविद्यालय प्रधान का हस्ताक्षर एवं मुहर',
-    { widthPx: 900, heightPx: 40, fontSizePx: 22, align: 'right', bold: true }
-  );
+    const hindiSubHeaderText = `इन्टरमीडिएट वार्षिक परीक्षा, ${annualYear} में सम्मिलित होने वाले उत्प्रेषण (Sent-up)/जाँच परीक्षा, ${sentUpYear} में अनुपस्थित/अनुत्तीर्ण (Non Sent-up) परीक्षार्थियों की सूची`;
+    const hindiFooterText = '+2 विद्यालय/महाविद्यालय प्रधान का हस्ताक्षर एवं मुहर';
 
-  const drawPageHeader = () => {
-    doc.setTextColor(0, 0, 0);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12.5);
-    doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 9, { align: 'center' });
+    const drawPageHeader = () => {
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12.5);
+      doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 9, { align: 'center' });
 
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.25);
-    doc.rect(8, 11, 281, 6.5);
-    if (hindiSubHeaderPng) {
-      try {
-        doc.addImage(hindiSubHeaderPng, 'PNG', 12, 11.6, 273, 5.3);
-      } catch {
-        doc.setFontSize(8.5);
-        doc.text(
-          `Intermediate Annual Exam ${annualYear} - Sent-Up / Test Exam ${sentUpYear} Absent List`,
-          148.5,
-          15.3,
-          { align: 'center' }
-        );
-      }
-    } else {
-      doc.setFontSize(8.5);
-      doc.text(
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(8, 11, 281, 6.5);
+      drawTrueHindiLine(
+        doc,
+        hindiSubHeaderText,
         `Intermediate Annual Exam ${annualYear} - Sent-Up / Test Exam ${sentUpYear} Absent List`,
         148.5,
         15.3,
-        { align: 'center' }
+        { fontSizePt: 9.2, align: 'center', bold: true, maxWidthMm: 274 }
       );
-    }
 
-    doc.rect(8, 17.5, 281, 5.5);
+      doc.rect(8, 17.5, 281, 5.5);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
     doc.text('+2 School/College Code :-', 14, 21.3);
@@ -3027,15 +2964,14 @@ export function exportAbsent12thPdf(
     doc.setFontSize(8.5);
     doc.setTextColor(0, 0, 0);
     doc.text(`Page ${pageNum} of ${faculties.length}`, 148.5, 202, { align: 'center' });
-    if (hindiFooterPng) {
-      try {
-        doc.addImage(hindiFooterPng, 'PNG', 195, 197.5, 92, 5.5);
-      } catch {
-        doc.text('+2 Principal / Headmaster Signature & Seal', 287, 202, { align: 'right' });
-      }
-    } else {
-      doc.text('+2 Principal / Headmaster Signature & Seal', 287, 202, { align: 'right' });
-    }
+    drawTrueHindiLine(
+      doc,
+      hindiFooterText,
+      '+2 Principal / Headmaster Signature & Seal',
+      288,
+      202,
+      { fontSizePt: 8.8, align: 'right', bold: true }
+    );
   });
 
   deliverGeneratedPdf(
@@ -3043,6 +2979,7 @@ export function exportAbsent12thPdf(
     `${filenamePrefix}.pdf`,
     '12th Absent / Non Sent-Up Students List'
   );
+  });
 }
 
 /**
@@ -3068,71 +3005,52 @@ function generate10th24ColPdf(
     sentUpYear = '2026',
   } = options;
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
+  runWithTrueTextDevanagari(() => {
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
 
-  const schoolCode = records[0]?.schoolCode || records[0]?.rollCode || '51803';
-  const schoolName = records[0]?.schoolName || 'H.S.S. BERUA';
+    const schoolCode = records[0]?.schoolCode || records[0]?.rollCode || '51803';
+    const schoolName = records[0]?.schoolName || 'H.S.S. BERUA';
 
-  const hindiBanner1Png = renderUnicodeTextToPngDataUrl(
-    `-: वार्षिक माध्यमिक परीक्षा, ${annualYear} में सम्मिलित होने वाले पंजीकृत नियमित एवं स्वतन्त्र कोटि के परीक्षार्थियों के उत्प्रेषण/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी :-`,
-    { widthPx: 2200, heightPx: 42, fontSizePx: 22, align: 'center', bold: true }
-  );
-  const hindiBanner2Png = renderUnicodeTextToPngDataUrl(bannerTitleHindi, {
-    widthPx: 1600,
-    heightPx: 40,
-    fontSizePx: 22,
-    align: 'left',
-    bold: true,
-  });
-  const hindiFooter10Png = renderUnicodeTextToPngDataUrl('विद्यालय प्रधान का हस्ताक्षर एवं मुहर', {
-    widthPx: 800,
-    heightPx: 40,
-    fontSizePx: 22,
-    align: 'right',
-    bold: true,
-  });
+    const hindiBanner1Text = `-: वार्षिक माध्यमिक परीक्षा, ${annualYear} में सम्मिलित होने वाले पंजीकृत नियमित एवं स्वतन्त्र कोटि के परीक्षार्थियों के उत्प्रेषण/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी :-`;
+    const hindiFooter10Text = 'विद्यालय प्रधान का हस्ताक्षर एवं मुहर';
 
-  const drawPageHeader = () => {
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.25);
-    doc.rect(8, 7, 281, 10);
+    const drawPageHeader = () => {
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(8, 7, 281, 10);
 
-    doc.setTextColor(0, 0, 0);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 11.2, { align: 'center' });
-    doc.setFontSize(8.5);
-    doc.text(`SENT-UP/TEST EXAM.-${sentUpYear}`, 148.5, 15.5, { align: 'center' });
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 11.2, { align: 'center' });
+      doc.setFontSize(8.5);
+      doc.text(`SENT-UP/TEST EXAM.-${sentUpYear}`, 148.5, 15.5, { align: 'center' });
 
-    doc.rect(8, 17, 281, 5);
-    if (hindiBanner1Png) {
-      try {
-        doc.addImage(hindiBanner1Png, 'PNG', 12, 17.4, 273, 4.2);
-      } catch {
-        doc.setFontSize(7.5);
-        doc.text(
-          `Annual Secondary Examination ${annualYear} - Sent-Up / Test Examination ${sentUpYear} Marks Register`,
-          148.5,
-          20.6,
-          { align: 'center' }
-        );
-      }
-    }
+      doc.rect(8, 17, 281, 5);
+      drawTrueHindiLine(
+        doc,
+        hindiBanner1Text,
+        `Annual Secondary Examination ${annualYear} - Sent-Up / Test Examination ${sentUpYear} Marks Register`,
+        148.5,
+        20.5,
+        { fontSizePt: 8.2, align: 'center', bold: true, maxWidthMm: 275 }
+      );
 
-    doc.rect(8, 22, 281, 5);
-    if (hindiBanner2Png) {
-      try {
-        doc.addImage(hindiBanner2Png, 'PNG', 9, 22.4, 160, 4.2);
-      } catch {
-        doc.setFontSize(7.5);
-        doc.text(englishFallback, 11, 25.5);
-      }
-    }
-  };
+      doc.rect(8, 22, 281, 5);
+      drawTrueHindiLine(
+        doc,
+        bannerTitleHindi,
+        englishFallback,
+        10.5,
+        25.5,
+        { fontSizePt: 8.2, align: 'left', bold: true, maxWidthMm: 274 }
+      );
+    };
 
   drawPageHeader();
 
@@ -3332,19 +3250,14 @@ function generate10th24ColPdf(
       doc.text(`Page ${data.pageNumber} of ${totalPages}`, 148.5, 202, {
         align: 'center',
       });
-      if (hindiFooter10Png) {
-        try {
-          doc.addImage(hindiFooter10Png, 'PNG', 200, 197.5, 85, 5);
-        } catch {
-          doc.text('विद्यालय प्रधान का हस्ताक्षर एवं मुहर', 287, 202, {
-            align: 'right',
-          });
-        }
-      } else {
-        doc.text('विद्यालय प्रधान का हस्ताक्षर एवं मुहर', 287, 202, {
-          align: 'right',
-        });
-      }
+      drawTrueHindiLine(
+        doc,
+        hindiFooter10Text,
+        'Headmaster Signature & Seal',
+        288,
+        202,
+        { fontSizePt: 8.8, align: 'right', bold: true }
+      );
     },
   });
 
@@ -3352,6 +3265,7 @@ function generate10th24ColPdf(
     ? '10th Visually Impaired Absent List'
     : '10th Absent / Non Sent-Up Students List';
   deliverGeneratedPdf(doc, `${filenamePrefix}.pdf`, reportTitle);
+  });
 }
 
 /**
@@ -3392,68 +3306,54 @@ export function exportVisuallyImpairedSentUp10thPdf(
     (r) => isMatricVisuallyImpaired(r) && !isMatricAbsentOrNonSentUp(r)
   );
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
+  runWithTrueTextDevanagari(() => {
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4',
+      compress: true,
+    });
 
-  const schoolCode = records[0]?.schoolCode || records[0]?.rollCode || '51803';
-  const schoolName = records[0]?.schoolName || 'H.S.S. BERUA';
+    const schoolCode = records[0]?.schoolCode || records[0]?.rollCode || '51803';
+    const schoolName = records[0]?.schoolName || 'H.S.S. BERUA';
 
-  const hindiBanner1Png = renderUnicodeTextToPngDataUrl(
-    `-: वार्षिक माध्यमिक परीक्षा, ${annualYear} में सम्मिलित होने वाले पंजीकृत नियमित एवं स्वतन्त्र कोटि के परीक्षार्थियों के उत्प्रेषण/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी :-`,
-    { widthPx: 2200, heightPx: 42, fontSizePx: 22, align: 'center', bold: true }
-  );
-  const hindiBanner2Png = renderUnicodeTextToPngDataUrl(
-    '(ii) दृष्टिबाधित (Visually Impaired/Blind) उत्प्रेषित (Sent-up) छात्र/छात्राओं के लिए विहित प्रपत्र :-',
-    { widthPx: 1600, heightPx: 40, fontSizePx: 22, align: 'left', bold: true }
-  );
-  const hindiFooter10Png = renderUnicodeTextToPngDataUrl('विद्यालय प्रधान का हस्ताक्षर व मुहर', {
-    widthPx: 800,
-    heightPx: 40,
-    fontSizePx: 22,
-    align: 'right',
-    bold: true,
-  });
+    const hindiBanner1Text = `-: वार्षिक माध्यमिक परीक्षा, ${annualYear} में सम्मिलित होने वाले पंजीकृत नियमित एवं स्वतन्त्र कोटि के परीक्षार्थियों के उत्प्रेषण/जाँच परीक्षा, ${sentUpYear} का प्राप्तांक पंजी :-`;
+    const hindiBanner2Text =
+      '(ii) दृष्टिबाधित (Visually Impaired/Blind) उत्प्रेषित (Sent-up) छात्र/छात्राओं के लिए विहित प्रपत्र :-';
+    const hindiFooter10Text = 'विद्यालय प्रधान का हस्ताक्षर व मुहर';
 
-  const drawPageHeader = () => {
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.25);
-    doc.rect(8, 7, 281, 10);
+    const drawPageHeader = () => {
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(8, 7, 281, 10);
 
-    doc.setTextColor(0, 0, 0);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 11.2, { align: 'center' });
-    doc.setFontSize(8.5);
-    doc.text(`SENT-UP/TEST EXAM.-${sentUpYear}`, 148.5, 15.5, { align: 'center' });
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.text('BIHAR SCHOOL EXAMINATION BOARD, PATNA', 148.5, 11.2, { align: 'center' });
+      doc.setFontSize(8.5);
+      doc.text(`SENT-UP/TEST EXAM.-${sentUpYear}`, 148.5, 15.5, { align: 'center' });
 
-    doc.rect(8, 17, 281, 5);
-    if (hindiBanner1Png) {
-      try {
-        doc.addImage(hindiBanner1Png, 'PNG', 12, 17.4, 273, 4.2);
-      } catch {
-        doc.setFontSize(7.5);
-        doc.text(
-          `Annual Secondary Examination ${annualYear} - Sent-Up / Test Examination ${sentUpYear} Marks Register`,
-          148.5,
-          20.6,
-          { align: 'center' }
-        );
-      }
-    }
+      doc.rect(8, 17, 281, 5);
+      drawTrueHindiLine(
+        doc,
+        hindiBanner1Text,
+        `Annual Secondary Examination ${annualYear} - Sent-Up / Test Examination ${sentUpYear} Marks Register`,
+        148.5,
+        20.5,
+        { fontSizePt: 8.2, align: 'center', bold: true, maxWidthMm: 275 }
+      );
 
-    doc.rect(8, 22, 281, 5);
-    if (hindiBanner2Png) {
-      try {
-        doc.addImage(hindiBanner2Png, 'PNG', 9, 22.4, 160, 4.2);
-      } catch {
-        doc.setFontSize(7.5);
-        doc.text('(ii) Prescribed Format for Visually Impaired Sent-Up Candidates :-', 11, 25.5);
-      }
-    }
-  };
+      doc.rect(8, 22, 281, 5);
+      drawTrueHindiLine(
+        doc,
+        hindiBanner2Text,
+        '(ii) Prescribed Format for Visually Impaired Sent-Up Candidates :-',
+        10.5,
+        25.5,
+        { fontSizePt: 8.2, align: 'left', bold: true, maxWidthMm: 274 }
+      );
+    };
 
   drawPageHeader();
 
@@ -3647,19 +3547,14 @@ export function exportVisuallyImpairedSentUp10thPdf(
       doc.text(`Page ${data.pageNumber} of ${totalPages}`, 148.5, 202, {
         align: 'center',
       });
-      if (hindiFooter10Png) {
-        try {
-          doc.addImage(hindiFooter10Png, 'PNG', 195, 197.5, 92, 5.5);
-        } catch {
-          doc.text('विद्यालय प्रधान का हस्ताक्षर व मुहर', 287, 202, {
-            align: 'right',
-          });
-        }
-      } else {
-        doc.text('विद्यालय प्रधान का हस्ताक्षर व मुहर', 287, 202, {
-          align: 'right',
-        });
-      }
+      drawTrueHindiLine(
+        doc,
+        hindiFooter10Text,
+        'Headmaster Signature & Seal',
+        288,
+        202,
+        { fontSizePt: 8.8, align: 'right', bold: true }
+      );
     },
   });
 
@@ -3668,6 +3563,7 @@ export function exportVisuallyImpairedSentUp10thPdf(
     `${prefix}.pdf`,
     '10th Visually Impaired Sent-Up Panji'
   );
+  });
 }
 
 /**

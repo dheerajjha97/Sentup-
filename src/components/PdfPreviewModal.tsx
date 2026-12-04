@@ -75,8 +75,8 @@ export const PdfPreviewModal: React.FC = () => {
         for (let pageNum = 1; pageNum <= pagesToRender; pageNum++) {
           if (cancelled) return;
           const page = await pdfDoc.getPage(pageNum);
-          // Render at crisp 2.0 scale so dense 30-column BSEB tables stay razor-sharp even when zoomed
-          const viewport = page.getViewport({ scale: 2.0 });
+          // Render at crisp 2.5 scale so dense BSEB tables & Devanagari vector text stay ultra-sharp even when zoomed
+          const viewport = page.getViewport({ scale: 2.5 });
           const canvas = document.createElement('canvas');
           canvas.width = Math.round(viewport.width);
           canvas.height = Math.round(viewport.height);

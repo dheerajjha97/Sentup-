@@ -23,7 +23,9 @@ import {
 } from './exportReports';
 import { runWithPdfCapture } from './pdfPreviewBus';
 import {
+  InterLetterCounts,
   LetterClassMode,
+  MatricLetterCounts,
   SavedLetterProfile,
   compute10thLetterCounts,
   compute12thLetterCounts,
@@ -31,6 +33,15 @@ import {
   padTwoDigits,
 } from './letterPadProfile';
 import { normalizeSchoolCode } from './teacherSubjectMatcher';
+import {
+  RichTrueTextSegment,
+  drawTrueUnicodeRichLine,
+  drawTrueUnicodeText,
+  drawTrueUnicodeWrappedParagraph,
+  ensureDevanagariPdfReady,
+  measureTrueTextWidthMm,
+  registerDevanagariFontsOnDoc,
+} from './pdfDevanagariTrueText';
 
 export interface CompletePackOptions {
   classMode: LetterClassMode;
@@ -40,149 +51,143 @@ export interface CompletePackOptions {
   onProgress?: (status: string) => void;
 }
 
-const FONT_HINDI = `'Noto Sans Devanagari', 'Mangal', 'Kohinoor Devanagari', sans-serif`;
-const FONT_MONO = `'JetBrains Mono', monospace`;
-
-function drawWrappedLines(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  maxWidth: number,
-  lineHeight: number,
-  firstLineIndent = 0
-): number {
-  const words = text.split(/\s+/).filter(Boolean);
-  let line = '';
-  let currentY = y;
-  let isFirstLine = true;
-
-  for (let i = 0; i < words.length; i++) {
-    const testLine = line ? `${line} ${words[i]}` : words[i];
-    const allowedWidth = isFirstLine ? maxWidth - firstLineIndent : maxWidth;
-    if (ctx.measureText(testLine).width > allowedWidth && line) {
-      ctx.fillText(line, isFirstLine ? x + firstLineIndent : x, currentY);
-      line = words[i];
-      currentY += lineHeight;
-      isFirstLine = false;
-    } else {
-      line = testLine;
-    }
-  }
-  if (line) {
-    ctx.fillText(line, isFirstLine ? x + firstLineIndent : x, currentY);
-    currentY += lineHeight;
-  }
-  return currentY;
+export interface LetterPadPdfParams {
+  classMode: LetterClassMode;
+  profile: SavedLetterProfile;
+  records: AdmitCardRecord[];
+  effectiveSchoolCode: string;
+  withHeader: boolean;
+  letterNumber?: string;
+  letterDate?: string;
+  interCountsOverride?: InterLetterCounts;
+  matricCountsOverride?: MatricLetterCounts;
 }
 
-interface RichSegment {
-  text: string;
-  bold?: boolean;
+export interface EnvelopeSlipPdfParams {
+  classMode: LetterClassMode;
+  profile: SavedLetterProfile;
+  records: AdmitCardRecord[];
+  effectiveSchoolCode: string;
+  copiesPerPage: 1 | 2;
+  interCountsOverride?: InterLetterCounts;
+  matricCountsOverride?: MatricLetterCounts;
+  totalOverride?: string;
 }
 
-function drawRichLine(
-  ctx: CanvasRenderingContext2D,
-  segments: RichSegment[],
-  x: number,
-  y: number,
-  fontSizePx: number
-): void {
-  let cursorX = x;
-  segments.forEach((seg) => {
-    ctx.font = `${seg.bold ? '700' : '400'} ${fontSizePx}px ${FONT_HINDI}`;
-    ctx.fillText(seg.text, cursorX, y);
-    cursorX += ctx.measureText(seg.text).width;
-  });
-}
+const COLOR_BLACK: [number, number, number] = [0, 0, 0];
+const COLOR_OFFICIAL_PRIMARY: [number, number, number] = [136, 19, 55]; // #881337
+const COLOR_OFFICIAL_SECONDARY: [number, number, number] = [30, 58, 138]; // #1e3a8a
 
-function canvasToA4PdfBytes(canvas: HTMLCanvasElement): Uint8Array {
+/**
+ * Builds a 100% TRUE VECTOR TEXT A4 PDF for the Official Hindi Forwarding Letter Pad
+ * (either with full Digital School Letterhead or Pre-Printed Blank Top Margin).
+ * Zero canvas rasterization or PNG images — all Hindi & English text is selectable & searchable.
+ */
+export async function buildLetterPadTrueTextPdf(params: LetterPadPdfParams): Promise<jsPDF> {
+  await ensureDevanagariPdfReady();
+
+  const {
+    classMode,
+    profile,
+    records,
+    effectiveSchoolCode,
+    withHeader,
+    letterNumber,
+    letterDate,
+    interCountsOverride,
+    matricCountsOverride,
+  } = params;
+  const isInter = classMode === 'INTERMEDIATE';
+
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
     format: 'a4',
     compress: true,
   });
-  const dataUrl = canvas.toDataURL('image/png');
-  doc.addImage(dataUrl, 'PNG', 0, 0, 210, 297, undefined, 'FAST');
-  return new Uint8Array(doc.output('arraybuffer'));
-}
+  registerDevanagariFontsOnDoc(doc);
 
-async function renderLetterPadPdfBytes(params: {
-  classMode: LetterClassMode;
-  profile: SavedLetterProfile;
-  records: AdmitCardRecord[];
-  effectiveSchoolCode: string;
-  withHeader: boolean;
-}): Promise<Uint8Array> {
-  const { classMode, profile, records, effectiveSchoolCode, withHeader } = params;
-  const isInter = classMode === 'INTERMEDIATE';
-
-  // High-DPI A4 portrait canvas (~192 DPI -> 1588 x 2246 px)
-  const W = 1588;
-  const H = 2246;
-  const mmToPx = W / 210;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, W, H);
-  ctx.textBaseline = 'alphabetic';
-
-  const sidePad = Math.max(8, Math.min(28, profile.sideMarginMm || 16)) * mmToPx;
-  const contentW = W - sidePad * 2;
+  const pageW = 210;
+  const sidePad = Math.max(8, Math.min(28, profile.sideMarginMm || 16));
+  const contentW = pageW - sidePad * 2;
   const isColor = profile.headerTheme === 'OFFICIAL_COLOR';
 
   let y = 0;
 
   if (!withHeader) {
     // Blank top margin for feeding physical pre-printed school letter pad
-    y = Math.max(12, profile.topMarginMm || 42) * mmToPx + 36;
+    y = Math.max(12, profile.topMarginMm || 42) + 5;
   } else {
-    y = 14 * mmToPx;
-    const primary = isColor ? '#881337' : '#000000';
-    const secondary = isColor ? '#1e3a8a' : '#000000';
+    y = 14;
+    const primary: [number, number, number] = isColor ? COLOR_OFFICIAL_PRIMARY : COLOR_BLACK;
+    const secondary: [number, number, number] = isColor ? COLOR_OFFICIAL_SECONDARY : COLOR_BLACK;
 
     // Top Strip: Email | Dept Line | Phone
-    if (profile.headerDeptLine.trim() || profile.headerEmail.trim() || profile.headerPhone.trim()) {
-      ctx.fillStyle = secondary;
+    if (
+      profile.headerDeptLine.trim() ||
+      profile.headerEmail.trim() ||
+      profile.headerPhone.trim()
+    ) {
       if (profile.headerEmail.trim()) {
-        ctx.font = `600 22px ${FONT_MONO}`;
-        ctx.textAlign = 'left';
-        ctx.fillText(`Email: ${profile.headerEmail.trim()}`, sidePad, y);
+        drawTrueUnicodeText(doc, `Email: ${profile.headerEmail.trim()}`, sidePad, y, {
+          fontSizePt: 8.2,
+          bold: true,
+          mono: true,
+          align: 'left',
+          color: secondary,
+          maxWidthMm: contentW * 0.34,
+        });
       }
       if (profile.headerDeptLine.trim()) {
-        ctx.font = `700 25px ${FONT_HINDI}`;
-        ctx.textAlign = 'center';
-        ctx.fillText(profile.headerDeptLine.trim(), W / 2, y);
+        drawTrueUnicodeText(doc, profile.headerDeptLine.trim(), pageW / 2, y, {
+          fontSizePt: 9.5,
+          bold: true,
+          align: 'center',
+          color: secondary,
+          maxWidthMm: contentW * 0.44,
+        });
       }
       if (profile.headerPhone.trim()) {
-        ctx.font = `600 22px ${FONT_MONO}`;
-        ctx.textAlign = 'right';
-        ctx.fillText(`मो०: ${profile.headerPhone.trim()}`, W - sidePad, y);
+        drawTrueUnicodeText(doc, `मो०: ${profile.headerPhone.trim()}`, pageW - sidePad, y, {
+          fontSizePt: 8.2,
+          bold: true,
+          mono: true,
+          align: 'right',
+          color: secondary,
+          maxWidthMm: contentW * 0.3,
+        });
       }
-      y += 34;
+      y += 5;
     }
 
-    // Main Header Row: Centered Official School Title (No Logo)
-    ctx.textAlign = 'center';
+    // Main Header Row: Centered Official School Title
     if (profile.headerOfficeLine.trim()) {
-      ctx.fillStyle = secondary;
-      ctx.font = `700 26px ${FONT_HINDI}`;
-      ctx.fillText(profile.headerOfficeLine.trim(), W / 2, y + 26);
+      drawTrueUnicodeText(doc, profile.headerOfficeLine.trim(), pageW / 2, y + 3.5, {
+        fontSizePt: 10,
+        bold: true,
+        align: 'center',
+        color: secondary,
+        maxWidthMm: contentW,
+      });
     }
 
-    ctx.fillStyle = primary;
-    ctx.font = `800 50px ${FONT_HINDI}`;
-    ctx.fillText(profile.schoolNameHindi, W / 2, y + 84);
+    drawTrueUnicodeText(doc, profile.schoolNameHindi, pageW / 2, y + 11.2, {
+      fontSizePt: 18.5,
+      bold: true,
+      align: 'center',
+      color: primary,
+      maxWidthMm: contentW,
+    });
 
-    ctx.fillStyle = secondary;
-    ctx.font = `700 29px ${FONT_HINDI}`;
-    ctx.fillText(profile.blockDistrictHindi, W / 2, y + 126);
+    drawTrueUnicodeText(doc, profile.blockDistrictHindi, pageW / 2, y + 16.8, {
+      fontSizePt: 11,
+      bold: true,
+      align: 'center',
+      color: secondary,
+      maxWidthMm: contentW,
+    });
 
-    y += 156;
+    y += 21.2;
 
     // Codes Bar
     const codeParts: string[] = [];
@@ -196,130 +201,217 @@ async function renderLetterPadPdfBytes(params: {
       codeParts.push(`स्थापना वर्ष : ${profile.headerEstYear.trim()}`);
     }
     if (codeParts.length > 0) {
-      ctx.fillStyle = '#000000';
-      ctx.font = `600 24px ${FONT_HINDI}`;
-      ctx.textAlign = 'center';
-      ctx.fillText(codeParts.join('     |     '), W / 2, y);
-      y += 22;
+      drawTrueUnicodeText(doc, codeParts.join('    |    '), pageW / 2, y, {
+        fontSizePt: 9,
+        bold: true,
+        align: 'center',
+        color: COLOR_BLACK,
+        maxWidthMm: contentW,
+      });
+      y += 3.2;
     }
 
-    // Double Rule Divider
-    ctx.fillStyle = primary;
-    ctx.fillRect(sidePad, y, contentW, 5);
-    ctx.fillStyle = secondary;
-    ctx.fillRect(sidePad, y + 9, contentW, 2);
-    y += 54;
+    // Crisp Vector Double Rule Divider
+    doc.setFillColor(primary[0], primary[1], primary[2]);
+    doc.rect(sidePad, y, contentW, 0.7, 'F');
+    doc.setFillColor(secondary[0], secondary[1], secondary[2]);
+    doc.rect(sidePad, y + 1.25, contentW, 0.3, 'F');
+    y += 7.8;
   }
 
   // Main Letter Body
-  ctx.fillStyle = '#000000';
-  const bodyFont = 29;
-  const lineH = 52;
+  const bodyPt = 10.8;
+  const lineH = 6.9;
 
   // Row 1: Patrank & Dinank
-  ctx.font = `600 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.textAlign = 'left';
-  ctx.fillText('पत्रांक :-  .............../', sidePad, y);
-  ctx.textAlign = 'right';
-  ctx.fillText(`दिनांक :-  ........../......../ ${profile.sentUpYear}`, W - sidePad, y);
-  y += 74;
+  const patrankText = letterNumber?.trim()
+    ? `पत्रांक :-  ${letterNumber.trim()}`
+    : 'पत्रांक :-  .............../';
+  const dinankText = letterDate?.trim()
+    ? `दिनांक :-  ${letterDate.trim()}`
+    : `दिनांक :-  ........../......../ ${profile.sentUpYear}`;
+
+  drawTrueUnicodeText(doc, patrankText, sidePad, y, {
+    fontSizePt: bodyPt,
+    bold: true,
+    align: 'left',
+    color: COLOR_BLACK,
+  });
+  drawTrueUnicodeText(doc, dinankText, pageW - sidePad, y, {
+    fontSizePt: bodyPt,
+    bold: true,
+    align: 'right',
+    color: COLOR_BLACK,
+  });
+  y += 9.8;
 
   // Preshak
-  const colLabelW = 190;
-  ctx.textAlign = 'left';
-  ctx.font = `400 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.fillText('प्रेषक :-', sidePad, y);
-  ctx.fillText(`${profile.designation},`, sidePad + colLabelW, y);
-  y += 46;
-  ctx.fillText(`${profile.schoolNameHindi},`, sidePad + colLabelW, y);
-  y += 46;
-  ctx.fillText(`${profile.blockDistrictHindi}।`, sidePad + colLabelW, y);
-  y += 66;
+  const colLabelW = 25.5;
+  drawTrueUnicodeText(doc, 'प्रेषक :-', sidePad, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+  });
+  drawTrueUnicodeText(doc, `${profile.designation},`, sidePad + colLabelW, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+    maxWidthMm: contentW - colLabelW,
+  });
+  y += 6.1;
+  drawTrueUnicodeText(doc, `${profile.schoolNameHindi},`, sidePad + colLabelW, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+    maxWidthMm: contentW - colLabelW,
+  });
+  y += 6.1;
+  drawTrueUnicodeText(doc, `${profile.blockDistrictHindi}।`, sidePad + colLabelW, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+    maxWidthMm: contentW - colLabelW,
+  });
+  y += 8.8;
 
   // Sewa Mein
-  ctx.fillText('सेवा में,', sidePad, y);
-  y += 48;
-  ctx.fillText(`${profile.recipientTitle},`, sidePad + colLabelW, y);
-  y += 46;
-  ctx.fillText(`${profile.recipientDistrict}।`, sidePad + colLabelW, y);
-  y += 66;
+  drawTrueUnicodeText(doc, 'सेवा में,', sidePad, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+  });
+  y += 6.4;
+  drawTrueUnicodeText(doc, `${profile.recipientTitle},`, sidePad + colLabelW, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+    maxWidthMm: contentW - colLabelW,
+  });
+  y += 6.1;
+  drawTrueUnicodeText(doc, `${profile.recipientDistrict}।`, sidePad + colLabelW, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+    maxWidthMm: contentW - colLabelW,
+  });
+  y += 8.8;
 
   // Subject
-  ctx.fillText('विषय :-', sidePad, y);
+  drawTrueUnicodeText(doc, 'विषय :-', sidePad, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+  });
   const subjectText = isInter
     ? `इन्टरमीडिएट वार्षिक परीक्षा, ${profile.annualYear} में सम्मिलित होने वाले परीक्षार्थियों के उत्प्रेषण (Sent-Up)/जाँच परीक्षा, ${profile.sentUpYear} का परीक्षाफल (हार्ड एवं सॉफ्ट कॉपी) का विहित प्रपत्र में आवश्यक कार्यार्थ प्रेषण।`
     : `वार्षिक माध्यमिक परीक्षा, ${profile.annualYear} में सम्मिलित होने वाले परीक्षार्थियों के उत्प्रेषण (Sent-Up)/जाँच परीक्षा, ${profile.sentUpYear} का परीक्षाफल (हार्ड एवं सॉफ्ट कॉपी) का विहित प्रपत्र में आवश्यक कार्यार्थ प्रेषण।`;
-  y = drawWrappedLines(ctx, subjectText, sidePad + colLabelW, y, contentW - colLabelW, 48);
-  y += 32;
+  y = drawTrueUnicodeWrappedParagraph(
+    doc,
+    subjectText,
+    sidePad + colLabelW,
+    y,
+    contentW - colLabelW,
+    6.4,
+    { fontSizePt: bodyPt, color: COLOR_BLACK }
+  );
+  y += 4.2;
 
   // Mahashay + Paragraph
-  ctx.fillText('महाशय,', sidePad, y);
-  y += 50;
+  drawTrueUnicodeText(doc, 'महाशय,', sidePad, y, {
+    fontSizePt: bodyPt,
+    align: 'left',
+    color: COLOR_BLACK,
+  });
+  y += 6.6;
+
   const bodyParagraph = isInter
     ? `उपर्युक्त विषयक प्रासंगिक पत्र के सम्बन्ध में अंकित करना है कि इन्टरमीडिएट वार्षिक परीक्षा, ${profile.annualYear} में सम्मिलित होने वाले पंजीकृत छात्र/छात्राओं का उत्प्रेषण (Sent-up)/जाँच परीक्षा दिनांक ${profile.examStartDate} से दिनांक ${profile.examEndDate} तक विद्यालय में संचालित की गई।`
     : `उपर्युक्त विषयक प्रासंगिक पत्र के सम्बन्ध में अंकित करना है कि वार्षिक माध्यमिक परीक्षा, ${profile.annualYear} में सम्मिलित होने वाले पंजीकृत छात्र/छात्राओं का उत्प्रेषण (Sent-up)/जाँच परीक्षा–${profile.sentUpYear} दिनांक ${profile.examStartDate} से दिनांक ${profile.examEndDate} तक विद्यालय में संचालित की गई।`;
-  y = drawWrappedLines(ctx, bodyParagraph, sidePad, y, contentW, lineH, 128);
-  y += 24;
+  y = drawTrueUnicodeWrappedParagraph(doc, bodyParagraph, sidePad, y, contentW, lineH, {
+    fontSizePt: bodyPt,
+    firstLineIndentMm: 17,
+    color: COLOR_BLACK,
+  });
+  y += 3.2;
 
   // Bold Underlined Lead-in
   const leadInText = 'परीक्षा में उपस्थित/अनुपस्थित नियमित/स्वतन्त्र छात्र–छात्राओं की विवरणी निम्नांकित है :-';
-  ctx.font = `700 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.fillText(leadInText, sidePad, y);
-  const leadW = ctx.measureText(leadInText).width;
-  ctx.fillRect(sidePad, y + 6, Math.min(leadW, contentW), 2.5);
-  y += 58;
+  drawTrueUnicodeText(doc, leadInText, sidePad, y, {
+    fontSizePt: bodyPt,
+    bold: true,
+    align: 'left',
+    color: COLOR_BLACK,
+    maxWidthMm: contentW,
+    underline: true,
+  });
+  y += 7.8;
 
-  // Rows
-  const colonX = W - sidePad - 175;
-  const valueX = W - sidePad - 60;
-  const rowFont = 27.5;
-  const rowH = isInter ? 54 : 50;
+  // Breakdown Rows
+  const colonX = pageW - sidePad - 23;
+  const valueX = pageW - sidePad - 8;
+  const labelMaxW = colonX - (sidePad + 7.2) - 4;
+  const rowPt = 10.2;
+  const rowH = isInter ? 7.2 : 6.6;
 
   if (isInter) {
-    const counts = compute12thLetterCounts(records);
-    const rows: Array<{ num: string; segments: RichSegment[]; val: string }> = [
+    const counts = interCountsOverride || compute12thLetterCounts(records);
+    const rows: Array<{ num: string; segments: RichTrueTextSegment[]; val: string }> = [
       {
         num: '1.',
         segments: [{ text: 'उत्प्रेषित (Sent-Up)/जाँच परीक्षा में उपस्थित नियमित छात्र–छात्राओं की संख्या' }],
-        val: counts.presentRegular,
+        val: counts.presentRegular || '00',
       },
       {
         num: '2.',
         segments: [{ text: 'व्यवसायिक पाठ्यक्रम के परीक्षार्थियों की संख्या' }],
-        val: counts.vocational,
+        val: counts.vocational || '00',
       },
       {
         num: '3.',
         segments: [{ text: 'अनुपस्थित/अनुत्तीर्ण (Absent/Non Sent-up) नियमित छात्र–छात्राओं की संख्या' }],
-        val: counts.absentNonSentUp,
+        val: counts.absentNonSentUp || '00',
       },
       {
         num: '4.',
         segments: [{ text: 'दृष्टिबाधित (Visually Impaired/Blind) छात्र–छात्राओं की संख्या' }],
-        val: counts.visuallyImpaired,
+        val: counts.visuallyImpaired || '00',
       },
       {
         num: '5.',
         segments: [{ text: 'स्वतन्त्र (Private) छात्र–छात्राओं की संख्या' }],
-        val: counts.privateStudents,
+        val: counts.privateStudents || '00',
       },
     ];
 
     rows.forEach((row) => {
-      ctx.textAlign = 'left';
-      ctx.font = `400 ${rowFont}px ${FONT_MONO}`;
-      ctx.fillText(row.num, sidePad, y);
-      drawRichLine(ctx, row.segments, sidePad + 54, y, rowFont);
-      ctx.textAlign = 'center';
-      ctx.font = `400 ${rowFont}px ${FONT_HINDI}`;
-      ctx.fillText(':-', colonX, y);
-      ctx.font = `700 ${rowFont}px ${FONT_MONO}`;
-      ctx.fillText(row.val, valueX, y);
+      drawTrueUnicodeText(doc, row.num, sidePad, y, {
+        fontSizePt: rowPt,
+        mono: true,
+        align: 'left',
+        color: COLOR_BLACK,
+      });
+      drawTrueUnicodeRichLine(doc, row.segments, sidePad + 7.2, y, {
+        fontSizePt: rowPt,
+        defaultColor: COLOR_BLACK,
+        maxWidthMm: labelMaxW,
+      });
+      drawTrueUnicodeText(doc, ':-', colonX, y, {
+        fontSizePt: rowPt,
+        align: 'center',
+        color: COLOR_BLACK,
+      });
+      drawTrueUnicodeText(doc, row.val, valueX, y, {
+        fontSizePt: rowPt,
+        bold: true,
+        mono: true,
+        align: 'center',
+        color: COLOR_BLACK,
+      });
       y += rowH;
     });
   } else {
-    const counts = compute10thLetterCounts(records);
-    const rows: Array<{ num: string; segments: RichSegment[]; val: string }> = [
+    const counts = matricCountsOverride || compute10thLetterCounts(records);
+    const rows: Array<{ num: string; segments: RichTrueTextSegment[]; val: string }> = [
       {
         num: '1.',
         segments: [
@@ -327,7 +419,7 @@ async function renderLetterPadPdfBytes(params: {
           { text: 'उपस्थित नियमित', bold: true },
           { text: ' छात्र–छात्राओं की संख्या' },
         ],
-        val: counts.presentRegular,
+        val: counts.presentRegular || '00',
       },
       {
         num: '2.',
@@ -336,7 +428,7 @@ async function renderLetterPadPdfBytes(params: {
           { text: 'उपस्थित पूर्ववर्ती', bold: true },
           { text: ' छात्र–छात्राओं की संख्या' },
         ],
-        val: counts.presentEx,
+        val: counts.presentEx || '00',
       },
       {
         num: '3.',
@@ -345,7 +437,7 @@ async function renderLetterPadPdfBytes(params: {
           { text: 'अनुपस्थित/अनुत्तीर्ण', bold: true },
           { text: ' छात्र–छात्राओं की संख्या' },
         ],
-        val: counts.absentFail,
+        val: counts.absentFail || '00',
       },
       {
         num: '4.',
@@ -354,7 +446,7 @@ async function renderLetterPadPdfBytes(params: {
           { text: 'उत्प्रेषित (Sent-Up)', bold: true },
           { text: ' छात्र–छात्राओं की संख्या' },
         ],
-        val: counts.blindSentUp,
+        val: counts.blindSentUp || '00',
       },
       {
         num: '5.',
@@ -363,7 +455,7 @@ async function renderLetterPadPdfBytes(params: {
           { text: 'अनुपस्थित/अनुत्तीर्ण', bold: true },
           { text: ' छात्र–छात्राओं की संख्या' },
         ],
-        val: counts.blindAbsent,
+        val: counts.blindAbsent || '00',
       },
       {
         num: '6.',
@@ -372,216 +464,313 @@ async function renderLetterPadPdfBytes(params: {
           { text: 'उपस्थित स्वतन्त्र', bold: true },
           { text: ' (Private) छात्र–छात्राओं की संख्या' },
         ],
-        val: counts.presentPrivate,
+        val: counts.presentPrivate || '00',
       },
     ];
 
     rows.forEach((row) => {
-      ctx.textAlign = 'left';
-      ctx.font = `400 ${rowFont}px ${FONT_MONO}`;
-      ctx.fillText(row.num, sidePad, y);
-      drawRichLine(ctx, row.segments, sidePad + 54, y, rowFont);
-      ctx.textAlign = 'center';
-      ctx.font = `400 ${rowFont}px ${FONT_HINDI}`;
-      ctx.fillText(':-', colonX, y);
-      ctx.font = `700 ${rowFont}px ${FONT_MONO}`;
-      ctx.fillText(row.val, valueX, y);
+      drawTrueUnicodeText(doc, row.num, sidePad, y, {
+        fontSizePt: rowPt,
+        mono: true,
+        align: 'left',
+        color: COLOR_BLACK,
+      });
+      drawTrueUnicodeRichLine(doc, row.segments, sidePad + 7.2, y, {
+        fontSizePt: rowPt,
+        defaultColor: COLOR_BLACK,
+        maxWidthMm: labelMaxW,
+      });
+      drawTrueUnicodeText(doc, ':-', colonX, y, {
+        fontSizePt: rowPt,
+        align: 'center',
+        color: COLOR_BLACK,
+      });
+      drawTrueUnicodeText(doc, row.val, valueX, y, {
+        fontSizePt: rowPt,
+        bold: true,
+        mono: true,
+        align: 'center',
+        color: COLOR_BLACK,
+      });
       y += rowH;
     });
   }
 
-  y += 32;
+  y += 4.2;
 
   // Closing Sentence
-  ctx.textAlign = 'left';
-  ctx.font = `400 ${bodyFont}px ${FONT_HINDI}`;
-  y = drawWrappedLines(
-    ctx,
+  y = drawTrueUnicodeWrappedParagraph(
+    doc,
     'अतः परीक्षोपरान्त विहित प्रपत्र में परीक्षाफल की हार्ड एवं सॉफ्ट कॉपी आवश्यक कार्यार्थ भवदीय को सादर समर्पित।',
     sidePad,
     y,
     contentW,
     lineH,
-    80
+    { fontSizePt: bodyPt, firstLineIndentMm: 10.5, color: COLOR_BLACK }
   );
-  y += 66;
+  y += 9;
 
   // Enclosure + Vishwasbhajan Signature Block
-  ctx.font = `700 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.textAlign = 'left';
   const sanlagnak = 'संलग्नक';
-  ctx.fillText(sanlagnak, sidePad, y);
-  const sanW = ctx.measureText(sanlagnak).width;
-  ctx.fillRect(sidePad, y + 6, sanW, 2.5);
-  ctx.font = `600 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.fillText(' :- यथोक्त।', sidePad + sanW, y);
+  const sanW = drawTrueUnicodeText(doc, sanlagnak, sidePad, y, {
+    fontSizePt: bodyPt,
+    bold: true,
+    align: 'left',
+    color: COLOR_BLACK,
+    underline: true,
+  });
+  drawTrueUnicodeText(doc, ' :- यथोक्त।', sidePad + sanW, y, {
+    fontSizePt: bodyPt,
+    bold: true,
+    align: 'left',
+    color: COLOR_BLACK,
+  });
 
-  const sigCenterX = W - sidePad - 230;
-  ctx.textAlign = 'center';
-  ctx.font = `400 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.fillText('विश्वासभाजन', sigCenterX, y);
+  const sigCenterX = pageW - sidePad - 31;
+  drawTrueUnicodeText(doc, 'विश्वासभाजन', sigCenterX, y, {
+    fontSizePt: bodyPt,
+    align: 'center',
+    color: COLOR_BLACK,
+  });
 
-  const sigY = y + 148;
-  ctx.font = `700 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.fillText(profile.signatureDesignation, sigCenterX, sigY);
-  ctx.font = `400 ${bodyFont}px ${FONT_HINDI}`;
-  ctx.fillText(profile.schoolNameHindi, sigCenterX, sigY + 46);
-  ctx.fillText(profile.blockDistrictHindi, sigCenterX, sigY + 92);
+  const sigY = y + 19.5;
+  drawTrueUnicodeText(doc, profile.signatureDesignation, sigCenterX, sigY, {
+    fontSizePt: bodyPt,
+    bold: true,
+    align: 'center',
+    color: COLOR_BLACK,
+    maxWidthMm: 64,
+  });
+  drawTrueUnicodeText(doc, profile.schoolNameHindi, sigCenterX, sigY + 6.1, {
+    fontSizePt: bodyPt,
+    align: 'center',
+    color: COLOR_BLACK,
+    maxWidthMm: 74,
+  });
+  drawTrueUnicodeText(doc, profile.blockDistrictHindi, sigCenterX, sigY + 12.2, {
+    fontSizePt: bodyPt,
+    align: 'center',
+    color: COLOR_BLACK,
+    maxWidthMm: 74,
+  });
 
-  return canvasToA4PdfBytes(canvas);
+  return doc;
 }
 
-async function renderEnvelopeSlipPdfBytes(params: {
-  classMode: LetterClassMode;
-  profile: SavedLetterProfile;
-  records: AdmitCardRecord[];
-  effectiveSchoolCode: string;
-  copiesPerPage: 1 | 2;
-}): Promise<Uint8Array> {
-  const { classMode, profile, records, effectiveSchoolCode, copiesPerPage } = params;
+export async function renderLetterPadPdfBytes(params: LetterPadPdfParams): Promise<Uint8Array> {
+  const doc = await buildLetterPadTrueTextPdf(params);
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+/**
+ * Builds a 100% TRUE VECTOR TEXT A4 PDF for the Official BSEB Lifafa (Envelope) Paste Slip
+ * (1 Slip per A4 or 2 Slips per A4 with crisp vector dashed cut guides).
+ * Zero canvas rasterization or PNG images — all text is selectable & searchable.
+ */
+export async function buildEnvelopeSlipTrueTextPdf(
+  params: EnvelopeSlipPdfParams
+): Promise<jsPDF> {
+  await ensureDevanagariPdfReady();
+
+  const {
+    classMode,
+    profile,
+    records,
+    effectiveSchoolCode,
+    copiesPerPage,
+    interCountsOverride,
+    matricCountsOverride,
+    totalOverride,
+  } = params;
   const isInter = classMode === 'INTERMEDIATE';
 
-  const W = 1588;
-  const H = 2246;
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, W, H);
-  ctx.textBaseline = 'alphabetic';
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+  registerDevanagariFontsOnDoc(doc);
+
+  const pageW = 210;
 
   const drawSingleSlip = (topY: number, slipHeight: number) => {
-    const outerMarginX = 95;
-    const slipW = W - outerMarginX * 2;
-    const padX = 52;
+    const outerMarginX = 12.5;
+    const slipW = pageW - outerMarginX * 2;
+    const padX = 7;
 
     // Optional Dashed Cut Border
     if (profile.envelopeShowCutBorder) {
-      ctx.save();
-      ctx.strokeStyle = '#000000';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([12, 8]);
-      ctx.strokeRect(outerMarginX, topY, slipW, slipHeight);
-      ctx.restore();
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.3);
+      doc.setLineDashPattern([2.2, 1.5], 0);
+      doc.rect(outerMarginX, topY, slipW, slipHeight, 'S');
+      doc.setLineDashPattern([], 0);
     }
 
     // Double-Bordered Header Box
     const boxW = slipW * 0.88;
     const boxX = outerMarginX + (slipW - boxW) / 2;
-    const boxY = topY + 40;
-    const boxH = 225;
+    const boxY = topY + 5.5;
+    const boxH = 29.5;
 
-    ctx.fillStyle = profile.envelopeBoxStyle === 'CREAM' ? '#fff6d6' : '#ffffff';
-    ctx.fillRect(boxX + 8, boxY + 8, boxW - 16, boxH - 16);
+    if (profile.envelopeBoxStyle === 'CREAM') {
+      doc.setFillColor(255, 246, 214); // #fff6d6
+      doc.rect(boxX + 1.1, boxY + 1.1, boxW - 2.2, boxH - 2.2, 'F');
+    }
 
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 6;
-    ctx.strokeRect(boxX, boxY, boxW, boxH);
-    ctx.lineWidth = 2;
-    ctx.strokeRect(boxX + 9, boxY + 9, boxW - 18, boxH - 18);
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.85);
+    doc.rect(boxX, boxY, boxW, boxH, 'S');
+    doc.setLineWidth(0.3);
+    doc.rect(boxX + 1.3, boxY + 1.3, boxW - 2.6, boxH - 2.6, 'S');
 
-    ctx.fillStyle = '#000000';
-    ctx.textAlign = 'center';
-    ctx.font = `700 35px ${FONT_HINDI}`;
+    const headerPt = 12.6;
+    const headerMaxW = boxW - 7;
     if (isInter) {
-      ctx.fillText(
+      drawTrueUnicodeText(
+        doc,
         `इन्टरमीडिएट वार्षिक परीक्षा—${profile.annualYear} में सम्मिलित होने वाले`,
-        W / 2,
-        boxY + 72
+        pageW / 2,
+        boxY + 9.5,
+        { fontSizePt: headerPt, bold: true, align: 'center', color: COLOR_BLACK, maxWidthMm: headerMaxW }
       );
-      ctx.fillText(
+      drawTrueUnicodeText(
+        doc,
         `परीक्षार्थियों का उत्प्रेषण (Sent-Up)/जाँच परीक्षा—${profile.sentUpYear} का`,
-        W / 2,
-        boxY + 132
+        pageW / 2,
+        boxY + 17.4,
+        { fontSizePt: headerPt, bold: true, align: 'center', color: COLOR_BLACK, maxWidthMm: headerMaxW }
       );
-      ctx.fillText('प्राप्तांक विहित प्रपत्रों में (हार्ड एवं सॉफ्ट कॉपी में)', W / 2, boxY + 192);
+      drawTrueUnicodeText(
+        doc,
+        'प्राप्तांक विहित प्रपत्रों में (हार्ड एवं सॉफ्ट कॉपी में)',
+        pageW / 2,
+        boxY + 25.2,
+        { fontSizePt: headerPt, bold: true, align: 'center', color: COLOR_BLACK, maxWidthMm: headerMaxW }
+      );
     } else {
-      ctx.fillText(
+      drawTrueUnicodeText(
+        doc,
         `माध्यमिक वार्षिक परीक्षा—${profile.annualYear} में सम्मिलित होने वाले परीक्षार्थियों का`,
-        W / 2,
-        boxY + 72
+        pageW / 2,
+        boxY + 9.5,
+        { fontSizePt: headerPt, bold: true, align: 'center', color: COLOR_BLACK, maxWidthMm: headerMaxW }
       );
-      ctx.fillText(
+      drawTrueUnicodeText(
+        doc,
         `उत्प्रेषण (Sent-Up)/जाँच परीक्षा—${profile.sentUpYear} का प्राप्तांक विहित प्रपत्रों में`,
-        W / 2,
-        boxY + 132
+        pageW / 2,
+        boxY + 17.4,
+        { fontSizePt: headerPt, bold: true, align: 'center', color: COLOR_BLACK, maxWidthMm: headerMaxW }
       );
-      ctx.fillText('(हार्ड एवं सॉफ्ट कॉपी में)', W / 2, boxY + 192);
+      drawTrueUnicodeText(
+        doc,
+        '(हार्ड एवं सॉफ्ट कॉपी में)',
+        pageW / 2,
+        boxY + 25.2,
+        { fontSizePt: headerPt, bold: true, align: 'center', color: COLOR_BLACK, maxWidthMm: headerMaxW }
+      );
     }
 
     // Underlined Bold Sub-heading
-    let y = boxY + boxH + 62;
-    const leadIn = 'परीक्षा में उपस्थित/अनुपस्थित नियमित/स्वतन्त्र छात्र–छात्राओं की विवरणी निम्नांकित है :—';
-    ctx.textAlign = 'left';
-    ctx.font = `700 28.5px ${FONT_HINDI}`;
-    ctx.fillText(leadIn, outerMarginX + padX, y);
-    const leadW = ctx.measureText(leadIn).width;
-    ctx.fillRect(outerMarginX + padX, y + 6, Math.min(leadW, slipW - padX * 2), 2.5);
-    y += 56;
-
+    let y = boxY + boxH + 8.2;
     const leftX = outerMarginX + padX;
-    const colonX = outerMarginX + slipW - padX - 160;
-    const valX = outerMarginX + slipW - padX - 52;
-    const rowFont = 27;
-    const rowH = isInter ? 54 : 49;
+    const innerW = slipW - padX * 2;
+    const leadIn = 'परीक्षा में उपस्थित/अनुपस्थित नियमित/स्वतन्त्र छात्र–छात्राओं की विवरणी निम्नांकित है :—';
+    drawTrueUnicodeText(doc, leadIn, leftX, y, {
+      fontSizePt: 10.4,
+      bold: true,
+      align: 'left',
+      color: COLOR_BLACK,
+      maxWidthMm: innerW,
+      underline: true,
+    });
+    y += 7.4;
+
+    const colonX = outerMarginX + slipW - padX - 21;
+    const valX = outerMarginX + slipW - padX - 7;
+    const labelMaxW = colonX - (leftX + 6.8) - 3.5;
+    const rowPt = 10;
+    const rowH = isInter ? 7.1 : 6.4;
 
     if (isInter) {
-      const counts = compute12thLetterCounts(records);
-      const totalStr = padTwoDigits(records.length);
-      const rows: Array<{ num: string; segments: RichSegment[]; val: string }> = [
+      const counts = interCountsOverride || compute12thLetterCounts(records);
+      const totalStr = totalOverride || padTwoDigits(records.length);
+      const rows: Array<{ num: string; segments: RichTrueTextSegment[]; val: string }> = [
         {
           num: '1.',
           segments: [{ text: 'उत्प्रेषित (Sent-Up)/जाँच परीक्षा में उपस्थित नियमित छात्र–छात्राओं की संख्या' }],
-          val: counts.presentRegular,
+          val: counts.presentRegular || '00',
         },
         {
           num: '2.',
           segments: [{ text: 'व्यवसायिक पाठ्यक्रम के परीक्षार्थियों की संख्या' }],
-          val: counts.vocational,
+          val: counts.vocational || '00',
         },
         {
           num: '3.',
           segments: [{ text: 'अनुपस्थित/अनुत्तीर्ण (Absent/Non Sent-up) नियमित छात्र–छात्राओं की संख्या' }],
-          val: counts.absentNonSentUp,
+          val: counts.absentNonSentUp || '00',
         },
         {
           num: '4.',
           segments: [{ text: 'दृष्टिबाधित (Visually Impaired/Blind) छात्र–छात्राओं की संख्या' }],
-          val: counts.visuallyImpaired,
+          val: counts.visuallyImpaired || '00',
         },
         {
           num: '5.',
           segments: [{ text: 'स्वतन्त्र (Private) छात्र–छात्राओं की संख्या' }],
-          val: counts.privateStudents,
+          val: counts.privateStudents || '00',
         },
       ];
 
       rows.forEach((row) => {
-        ctx.textAlign = 'left';
-        ctx.font = `400 ${rowFont}px ${FONT_MONO}`;
-        ctx.fillText(row.num, leftX, y);
-        drawRichLine(ctx, row.segments, leftX + 52, y, rowFont);
-        ctx.textAlign = 'center';
-        ctx.font = `400 ${rowFont}px ${FONT_HINDI}`;
-        ctx.fillText(':-', colonX, y);
-        ctx.font = `700 ${rowFont}px ${FONT_MONO}`;
-        ctx.fillText(row.val, valX, y);
+        drawTrueUnicodeText(doc, row.num, leftX, y, {
+          fontSizePt: rowPt,
+          mono: true,
+          align: 'left',
+          color: COLOR_BLACK,
+        });
+        drawTrueUnicodeRichLine(doc, row.segments, leftX + 6.8, y, {
+          fontSizePt: rowPt,
+          defaultColor: COLOR_BLACK,
+          maxWidthMm: labelMaxW,
+        });
+        drawTrueUnicodeText(doc, ':-', colonX, y, {
+          fontSizePt: rowPt,
+          align: 'center',
+          color: COLOR_BLACK,
+        });
+        drawTrueUnicodeText(doc, row.val, valX, y, {
+          fontSizePt: rowPt,
+          bold: true,
+          mono: true,
+          align: 'center',
+          color: COLOR_BLACK,
+        });
         y += rowH;
       });
 
       // Bottom Total Row (12th)
-      y += 20;
-      ctx.font = `700 30px ${FONT_HINDI}`;
-      ctx.textAlign = 'right';
-      ctx.fillText('विद्यालय में नामांकित कुल छात्रों की संख्या:—', colonX + 26, y);
-      ctx.font = `700 31px ${FONT_MONO}`;
-      ctx.textAlign = 'center';
-      ctx.fillText(totalStr, valX, y);
+      y += 2.6;
+      drawTrueUnicodeText(doc, 'विद्यालय में नामांकित कुल छात्रों की संख्या:—', colonX + 3.5, y, {
+        fontSizePt: 11,
+        bold: true,
+        align: 'right',
+        color: COLOR_BLACK,
+      });
+      drawTrueUnicodeText(doc, totalStr, valX, y, {
+        fontSizePt: 11.4,
+        bold: true,
+        mono: true,
+        align: 'center',
+        color: COLOR_BLACK,
+      });
     } else {
-      const counts = compute10thLetterCounts(records);
-      const totalStr = padTwoDigits(records.length);
-      const rows: Array<{ num: string; segments: RichSegment[]; val: string }> = [
+      const counts = matricCountsOverride || compute10thLetterCounts(records);
+      const totalStr = totalOverride || padTwoDigits(records.length);
+      const rows: Array<{ num: string; segments: RichTrueTextSegment[]; val: string }> = [
         {
           num: '1.',
           segments: [
@@ -589,7 +778,7 @@ async function renderEnvelopeSlipPdfBytes(params: {
             { text: 'उपस्थित नियमित', bold: true },
             { text: ' छात्र–छात्राओं की संख्या' },
           ],
-          val: counts.presentRegular,
+          val: counts.presentRegular || '00',
         },
         {
           num: '2.',
@@ -598,7 +787,7 @@ async function renderEnvelopeSlipPdfBytes(params: {
             { text: 'उपस्थित पूर्ववर्ती', bold: true },
             { text: ' छात्र–छात्राओं की संख्या' },
           ],
-          val: counts.presentEx,
+          val: counts.presentEx || '00',
         },
         {
           num: '3.',
@@ -607,7 +796,7 @@ async function renderEnvelopeSlipPdfBytes(params: {
             { text: 'अनुपस्थित/अनुत्तीर्ण', bold: true },
             { text: ' छात्र–छात्राओं की संख्या' },
           ],
-          val: counts.absentFail,
+          val: counts.absentFail || '00',
         },
         {
           num: '4.',
@@ -616,7 +805,7 @@ async function renderEnvelopeSlipPdfBytes(params: {
             { text: 'उत्प्रेषित (Sent-Up)', bold: true },
             { text: ' छात्र–छात्राओं की संख्या' },
           ],
-          val: counts.blindSentUp,
+          val: counts.blindSentUp || '00',
         },
         {
           num: '5.',
@@ -625,7 +814,7 @@ async function renderEnvelopeSlipPdfBytes(params: {
             { text: 'अनुपस्थित/अनुत्तीर्ण', bold: true },
             { text: ' छात्र–छात्राओं की संख्या' },
           ],
-          val: counts.blindAbsent,
+          val: counts.blindAbsent || '00',
         },
         {
           num: '6.',
@@ -634,89 +823,132 @@ async function renderEnvelopeSlipPdfBytes(params: {
             { text: 'उपस्थित स्वतन्त्र', bold: true },
             { text: ' (Private) छात्र–छात्राओं की संख्या' },
           ],
-          val: counts.presentPrivate,
+          val: counts.presentPrivate || '00',
         },
       ];
 
       rows.forEach((row) => {
-        ctx.textAlign = 'left';
-        ctx.font = `400 ${rowFont}px ${FONT_MONO}`;
-        ctx.fillText(row.num, leftX, y);
-        drawRichLine(ctx, row.segments, leftX + 52, y, rowFont);
-        ctx.textAlign = 'center';
-        ctx.font = `400 ${rowFont}px ${FONT_HINDI}`;
-        ctx.fillText(':-', colonX, y);
-        ctx.font = `700 ${rowFont}px ${FONT_MONO}`;
-        ctx.fillText(row.val, valX, y);
+        drawTrueUnicodeText(doc, row.num, leftX, y, {
+          fontSizePt: rowPt,
+          mono: true,
+          align: 'left',
+          color: COLOR_BLACK,
+        });
+        drawTrueUnicodeRichLine(doc, row.segments, leftX + 6.8, y, {
+          fontSizePt: rowPt,
+          defaultColor: COLOR_BLACK,
+          maxWidthMm: labelMaxW,
+        });
+        drawTrueUnicodeText(doc, ':-', colonX, y, {
+          fontSizePt: rowPt,
+          align: 'center',
+          color: COLOR_BLACK,
+        });
+        drawTrueUnicodeText(doc, row.val, valX, y, {
+          fontSizePt: rowPt,
+          bold: true,
+          mono: true,
+          align: 'center',
+          color: COLOR_BLACK,
+        });
         y += rowH;
       });
 
       // Bottom Total Row (10th)
-      y += 20;
-      ctx.font = `700 30px ${FONT_HINDI}`;
-      ctx.textAlign = 'right';
-      ctx.fillText('विद्यालय में पंजीकृत कुल छात्रों की संख्या:—', colonX + 26, y);
-      ctx.font = `700 31px ${FONT_MONO}`;
-      ctx.textAlign = 'center';
-      ctx.fillText(totalStr, valX, y);
+      y += 2.6;
+      drawTrueUnicodeText(doc, 'विद्यालय में पंजीकृत कुल छात्रों की संख्या:—', colonX + 3.5, y, {
+        fontSizePt: 11,
+        bold: true,
+        align: 'right',
+        color: COLOR_BLACK,
+      });
+      drawTrueUnicodeText(doc, totalStr, valX, y, {
+        fontSizePt: 11.4,
+        bold: true,
+        mono: true,
+        align: 'center',
+        color: COLOR_BLACK,
+      });
     }
 
     // Optional School Footer
     if (profile.envelopeShowSchoolFooter) {
-      y += 42;
-      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(leftX, y - 24);
-      ctx.lineTo(outerMarginX + slipW - padX, y - 24);
-      ctx.stroke();
+      y += 5.8;
+      doc.setDrawColor(140, 140, 140);
+      doc.setLineWidth(0.25);
+      doc.line(leftX, y - 3.2, outerMarginX + slipW - padX, y - 3.2);
 
-      ctx.fillStyle = '#000000';
-      ctx.font = `600 24px ${FONT_HINDI}`;
-      ctx.textAlign = 'left';
-      ctx.fillText(`प्रेषक: ${profile.schoolNameHindi}, ${profile.blockDistrictHindi}`, leftX, y + 6);
-      if (effectiveSchoolCode) {
-        ctx.font = `700 23px ${FONT_MONO}`;
-        ctx.textAlign = 'right';
-        ctx.fillText(
-          `${isInter ? '+2 Code' : 'Code'}: ${effectiveSchoolCode}`,
-          outerMarginX + slipW - padX,
-          y + 6
-        );
+      const codeText = effectiveSchoolCode
+        ? `${isInter ? '+2 Code' : 'Code'}: ${effectiveSchoolCode}`
+        : '';
+      const codeReserveW = codeText
+        ? measureTrueTextWidthMm(doc, codeText, { fontSizePt: 8.6, bold: true, mono: true }) + 4
+        : 0;
+
+      drawTrueUnicodeText(
+        doc,
+        `प्रेषक: ${profile.schoolNameHindi}, ${profile.blockDistrictHindi}`,
+        leftX,
+        y + 0.8,
+        {
+          fontSizePt: 9,
+          bold: true,
+          align: 'left',
+          color: COLOR_BLACK,
+          maxWidthMm: innerW - codeReserveW,
+        }
+      );
+
+      if (codeText) {
+        drawTrueUnicodeText(doc, codeText, outerMarginX + slipW - padX, y + 0.8, {
+          fontSizePt: 8.6,
+          bold: true,
+          mono: true,
+          align: 'right',
+          color: COLOR_BLACK,
+        });
       }
     }
   };
 
-  const singleHeight = profile.envelopeShowSchoolFooter ? 830 : 770;
+  const singleHeight = profile.envelopeShowSchoolFooter ? 110 : 102;
 
   if (copiesPerPage === 1) {
-    drawSingleSlip(130, singleHeight);
+    drawSingleSlip(18, singleHeight);
   } else {
-    drawSingleSlip(110, singleHeight);
+    drawSingleSlip(14, singleHeight);
 
-    // Scissor Cut Divider Line
-    const midY = 110 + singleHeight + 135;
-    ctx.save();
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([14, 10]);
-    ctx.beginPath();
-    ctx.moveTo(95, midY);
-    ctx.lineTo(W / 2 - 210, midY);
-    ctx.moveTo(W / 2 + 210, midY);
-    ctx.lineTo(W - 95, midY);
-    ctx.stroke();
-    ctx.restore();
+    // Crisp Vector Dashed Cut Divider Line
+    const midY = 14 + singleHeight + 17;
+    const cutLabel = 'काटने की रेखा (Cut Here)';
+    const cutLabelW = measureTrueTextWidthMm(doc, cutLabel, { fontSizePt: 8.5, bold: true });
+    const gapHalf = cutLabelW / 2 + 4;
 
-    ctx.fillStyle = '#000000';
-    ctx.font = `600 22px ${FONT_HINDI}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('✂  काटने की रेखा (Cut Here)  ✂', W / 2, midY + 7);
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.3);
+    doc.setLineDashPattern([2.5, 1.8], 0);
+    doc.line(12.5, midY, pageW / 2 - gapHalf, midY);
+    doc.line(pageW / 2 + gapHalf, midY, pageW - 12.5, midY);
+    doc.setLineDashPattern([], 0);
 
-    drawSingleSlip(midY + 135, singleHeight);
+    drawTrueUnicodeText(doc, cutLabel, pageW / 2, midY + 1, {
+      fontSizePt: 8.5,
+      bold: true,
+      align: 'center',
+      color: COLOR_BLACK,
+    });
+
+    drawSingleSlip(midY + 17, singleHeight);
   }
 
-  return canvasToA4PdfBytes(canvas);
+  return doc;
+}
+
+export async function renderEnvelopeSlipPdfBytes(
+  params: EnvelopeSlipPdfParams
+): Promise<Uint8Array> {
+  const doc = await buildEnvelopeSlipTrueTextPdf(params);
+  return new Uint8Array(doc.output('arraybuffer'));
 }
 
 /**
@@ -772,10 +1004,9 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
     `INCLUDED FILES:`,
   ];
 
-  // Ensure Devanagari web font is ready before rendering Letter Pad & Lifafa PDFs
-  if (typeof document !== 'undefined' && document.fonts?.ready) {
-    await document.fonts.ready;
-  }
+  // Load HarfBuzz + NotoSansDevanagari TTF fonts upfront so EVERY PDF in the pack emits 100% true vector text
+  onProgress?.('Loading Hindi Vector Fonts...');
+  await ensureDevanagariPdfReady();
 
   const annualYear = profile.annualYear || '2027';
   const sentUpYear = profile.sentUpYear || '2026';
@@ -842,7 +1073,7 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
     manifestLines.push(`  [Excel]      01_Excel_Reports/${f.filename}`);
   });
 
-  // 2. Capture ALL PDF Reports
+  // 2. Capture ALL PDF Reports (True Vector Text)
   onProgress?.('Generating PDF Reports...');
   const pdfFiles = runWithPdfCapture(() => {
     if (isInter) {
@@ -920,7 +1151,7 @@ export async function downloadCompleteClassPackZip(options: CompletePackOptions)
     manifestLines.push(`  [Attendance] 03_Attendance_Sheets/${cleanName}`);
   });
 
-  // 4. Generate Official Hindi Letter Pad PDFs & Lifafa Paste Slip PDFs
+  // 4. Generate Official Hindi Letter Pad PDFs & Lifafa Paste Slip PDFs (100% True Vector Text)
   onProgress?.('Generating Letter Pad & Lifafa PDFs...');
   const letterPrefix = isInter ? '12th' : '10th';
 

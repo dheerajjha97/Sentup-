@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Printer,
+  Download,
   RotateCcw,
   FileText,
   Building2,
@@ -14,6 +15,11 @@ import {
 } from 'lucide-react';
 import { AdmitCardRecord } from '../types/admitCard';
 import { normalizeSchoolCode } from '../utils/teacherSubjectMatcher';
+import {
+  buildEnvelopeSlipTrueTextPdf,
+  buildLetterPadTrueTextPdf,
+} from '../utils/completePackExporter';
+import { deliverGeneratedPdf } from '../utils/pdfPreviewBus';
 import {
   InterLetterCounts,
   LetterClassMode,
@@ -247,6 +253,8 @@ export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps>
     return schools.length === 1 ? schools[0] : null;
   }, [schools, selectedSchoolCode]);
 
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+
   const handlePrint = () => {
     window.print();
   };
@@ -255,6 +263,54 @@ export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps>
   const isEnvelope = docMode === 'ENVELOPE_SLIP';
   const effectiveSchoolCode = profile.headerSchoolCode.trim() || activeSchoolInfo?.code || '';
   const isColorHeader = profile.headerTheme === 'OFFICIAL_COLOR';
+
+  const handleDownloadPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const classSlug = isInter ? '12th' : '10th';
+      const codeSlug = (effectiveSchoolCode || 'ALL').replace(/[^A-Za-z0-9_-]/g, '');
+      const dateStamp = new Date().toISOString().slice(0, 10);
+
+      if (isEnvelope) {
+        const doc = await buildEnvelopeSlipTrueTextPdf({
+          classMode,
+          profile,
+          records: scopedRecords,
+          effectiveSchoolCode,
+          copiesPerPage: profile.envelopeCopiesPerPage,
+          interCountsOverride: isInter ? interCounts : undefined,
+          matricCountsOverride: !isInter ? matricCounts : undefined,
+          totalOverride: isInter ? computedInterTotal : computedMatricTotal,
+        });
+        deliverGeneratedPdf(
+          doc,
+          `${classSlug}_Lifafa_Slip_${profile.envelopeCopiesPerPage}x_${codeSlug}_${dateStamp}.pdf`,
+          `${isInter ? '12th Intermediate' : '10th Matric'} Lifafa Paste Slip (${profile.envelopeCopiesPerPage}/A4)`
+        );
+      } else {
+        const withHeader = profile.paperMode === 'PLAIN_A4';
+        const doc = await buildLetterPadTrueTextPdf({
+          classMode,
+          profile,
+          records: scopedRecords,
+          effectiveSchoolCode,
+          withHeader,
+          letterNumber,
+          letterDate,
+          interCountsOverride: isInter ? interCounts : undefined,
+          matricCountsOverride: !isInter ? matricCounts : undefined,
+        });
+        deliverGeneratedPdf(
+          doc,
+          `${classSlug}_Letter_Pad_${withHeader ? 'WithHeader' : 'PrePrinted'}_${codeSlug}_${dateStamp}.pdf`,
+          `${isInter ? '12th Intermediate' : '10th Matric'} Forwarding Letter Pad`
+        );
+      }
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
 
   const renderEnvelopeSlip = (copyIndex: number) => (
     <div
@@ -532,6 +588,16 @@ export const IntermediateLetterPadView: React.FC<IntermediateLetterPadViewProps>
                 </button>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isExportingPdf}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
+            >
+              <Download className="h-4 w-4" />
+              <span>{isExportingPdf ? 'Preparing PDF...' : 'Download PDF'}</span>
+            </button>
 
             <button
               type="button"
